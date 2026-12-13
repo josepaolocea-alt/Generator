@@ -1159,6 +1159,16 @@
       return filename;
     }
 
+    async function buildBlankSipFcsReport(year, month) {
+      if (!Number.isInteger(year) || year < 1900 || year > 9999
+        || !Number.isInteger(month) || month < 0 || month >= MONTHS.length) {
+        throw new Error('Choose a valid month and enter a four-digit year.');
+      }
+      const sheets = [...DEFAULT_SHEETS, { id: 's_ip_monitoring', name: 'IP Monitoring', layout: 'ip_monitoring', active: true }];
+      const { blob } = await buildSipFcsBlob({ year, month, sheets, rules: [], includeIndex: true, changelog: '' });
+      return { title: `${MONTHS[month]} ${year} SIP FCS Hourly Record`, blob };
+    }
+
     const SIP_LAYOUT_RULE_SCOPES = [
       { value: '__layout_alarm__',  label: 'Global rules for all Alarm Log',    layout: 'alarm' },
       { value: '__layout_hourly__', label: 'Global rules for all Hourly Block', layout: 'hourly' },
@@ -1200,6 +1210,16 @@
         fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: rule.color || fallbackColor } },
         font: { bold: !!rule.bold, color: { argb: rule.fontColor || 'FFFFFFFF' } },
       };
+    }
+
+    function addSipRowMaxRule(ws, firstCol, lastCol, startRow, endRow, style, priority, rowCondition) {
+      const cell = `${firstCol}${startRow}`;
+      const rowRange = `$${firstCol}${startRow}:$${lastCol}${startRow}`;
+      const conditions = [rowCondition, `ISNUMBER(${cell})`, `${cell}=MAX(${rowRange})`].filter(Boolean);
+      ws.addConditionalFormatting({
+        ref: `${cell}:${lastCol}${endRow}`,
+        rules: [{ type: 'expression', formulae: [`AND(${conditions.join(',')})`], style, priority }],
+      });
     }
 
     function applyTabularSheetRules(ws, sheet, allRules, dataStartRow, dataEndRow, lastColumn, firstColumn = 1) {
@@ -1366,14 +1386,7 @@
           };
           const priority = 10 + idx;
           if (r.type === 'maxInRow') {
-            ws.addConditionalFormatting({
-              ref: dataRange,
-              rules: [{
-                type: 'expression',
-                formulae: [`AND(ISNUMBER(${firstCol}${dataStartRow}),${firstCol}${dataStartRow}=MAX($${firstCol}${dataStartRow}:$${lastCol}${dataStartRow}))`],
-                style, priority,
-              }],
-            });
+            addSipRowMaxRule(ws, firstCol, lastCol, dataStartRow, dataEndRow, style, priority);
           } else if (r.type === 'maxInCol') {
             ws.addConditionalFormatting({
               ref: dataRange,
@@ -1581,7 +1594,8 @@
       for (let col = firstHourCol; col <= totalCols; col++) ws.getColumn(col).width = 7;
       ws.views = [{ state: 'frozen', ySplit: header.number, ...(hasNote ? {} : { xSplit: 3 }), showGridLines: false }];
 
-      let row = header.number + 1;
+      const firstDataRow = header.number + 1;
+      let row = firstDataRow;
       for (let day = 1; day <= days; day++) {
         const dateRow = row;
         for (const site of sites) {
@@ -1632,6 +1646,17 @@
           row++;
         }
       }
+
+      if (row === firstDataRow) return;
+      const rules = rulesForSheet(allRules, sheet);
+      const maxRules = rules.map((rule, index) => ({ rule, index })).filter(({ rule }) => rule.type === 'maxInRow');
+      if (!maxRules.length) maxRules.push({ rule: { enabled: true }, index: rules.length });
+      maxRules.forEach(({ rule, index }) => {
+        if (!rule.enabled) return;
+        // Column C identifies the IP and TOTAL rows. The separator rows have no label.
+        addSipRowMaxRule(ws, colLetter(firstHourCol), colLetter(totalCols), firstDataRow, row - 1,
+          sipRuleStyle(rule), 10 + index, `$C${firstDataRow}<>""`);
+      });
     }
 
     function buildFlatSheet(ws, s, year, month, allRules) {
@@ -2902,7 +2927,42 @@
       // earlier sessions, and trashing a same-named destination would destroy
       // real user data to tidy a temp file.
       async function createSheet(name, blob, operation = 'creating the Google Sheet') {
-        const token = await getToken();
+        return uploadNewSheet(name, blob, await getToken(), operation);
+      }
+
+      // Use a separate, short-lived Drive-only grant for the create-only workflow.
+      function authorizeNewSheet(oauthClientId) {
+        return new Promise((resolve, reject) => {
+          if (!oauthClientId) {
+            reject(new Error('The Google Sheets connection has not been configured.'));
+            return;
+          }
+          if (!gisReady()) {
+            reject(new Error('Google sign-in has not loaded yet. Try again in a moment.'));
+            return;
+          }
+          const client = window.google.accounts.oauth2.initTokenClient({
+            client_id: oauthClientId,
+            scope: GOOGLE_DRIVE_SCOPE,
+            include_granted_scopes: false,
+            callback: (response) => {
+              if (response.error) {
+                reject(new Error(response.error_description || response.error));
+              } else if (!response.access_token || !String(response.scope || '').split(/\s+/).includes(GOOGLE_DRIVE_SCOPE)) {
+                reject(new Error('Allow Google Drive access to create your spreadsheet.'));
+              } else {
+                resolve(response.access_token);
+              }
+            },
+            error_callback: ({ type }) => reject(new Error(
+              type === 'popup_closed' ? 'Google sign-in was canceled.' : 'Could not open Google sign-in. Allow pop-ups and try again.'
+            )),
+          });
+          client.requestAccessToken({ prompt: 'select_account' });
+        });
+      }
+
+      async function uploadNewSheet(name, blob, token, operation = 'creating the Google Sheet') {
         const metadata = { name, mimeType: 'application/vnd.google-apps.spreadsheet' };
         const attempts = 4;
         let response;
@@ -3929,7 +3989,16 @@
         });
       }
 
-      return { isConfigured, setClientId, gisReady, getToken, connect, silentConnect, disconnect, isConnected, email, createSheet, appendMissingTabs, replaceExistingTabs, updateValuesInPlace, trimSheetGrids, installSipFcsPasteSum, sheetUrl, spreadsheetTitle, loadSpreadsheetTitle, ensureFolder, uploadRawFile, folderUrl, folderMeta, setPickerApiKey, hasPickerKey, pickFolder };
+      async function createBlankSipFcsSheet(year, month, oauthClientId, stillSignedIn) {
+        const token = await authorizeNewSheet(oauthClientId);
+        if (!stillSignedIn()) return null;
+        const { title, blob } = await buildBlankSipFcsReport(year, month);
+        if (!stillSignedIn()) return null;
+        const fileId = await uploadNewSheet(title, blob, token);
+        return stillSignedIn() ? { title, url: sheetUrl(fileId) } : null;
+      }
+
+      return { isConfigured, setClientId, gisReady, getToken, connect, silentConnect, disconnect, isConnected, email, createSheet, createBlankSipFcsSheet, appendMissingTabs, replaceExistingTabs, updateValuesInPlace, trimSheetGrids, installSipFcsPasteSum, sheetUrl, spreadsheetTitle, loadSpreadsheetTitle, ensureFolder, uploadRawFile, folderUrl, folderMeta, setPickerApiKey, hasPickerKey, pickFolder };
     })();
 
     /* ============================================================
@@ -6635,6 +6704,80 @@ https://bit.ly/4vrcu64`;
       );
     }
 
+    function BlankSipFcsWorkspace({ moduleSwitch, sync, theme, onToggleTheme, googleConfigured, googleLoading, creation, onCreate }) {
+      const today = new Date();
+      const [month, setMonth] = useState(today.getMonth());
+      const [year, setYear] = useState(String(today.getFullYear()));
+      const validYear = /^\d{4}$/.test(year) && Number(year) >= 1900;
+
+      return (
+        <div className="flex min-h-screen text-neutral-100">
+          <aside className="w-[320px] shrink-0 border-r border-neutral-900 bg-[#17171a] h-screen sticky top-0 flex flex-col">
+            <div className="p-5">
+              <div className="flex items-center justify-between gap-2">
+                <SyncBadge sync={sync} />
+                <button type="button" onClick={onToggleTheme}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 text-xs text-neutral-400 hover:text-neutral-100">
+                  {theme === 'dark' ? <IconSun /> : <IconMoon />}
+                  {theme === 'dark' ? 'Light' : 'Dark'}
+                </button>
+              </div>
+              <h1 className="text-[17px] font-bold tracking-tight">Monthly Report Generator</h1>
+              <p className="mt-1 text-xs text-neutral-500">Semi-admin · Generate only</p>
+              <AccountChip sync={sync} />
+            </div>
+          </aside>
+          <main className="flex-1 min-w-0 flex flex-col">
+            <header className="app-topbar flex flex-wrap items-start justify-between gap-4 sticky z-10">
+              <div className="app-title-block">
+                <div className="text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-1">Module</div>
+                <h2 className="text-[22px] font-bold tracking-tight">SIP / FCS</h2>
+              </div>
+              <div className="app-header-controls flex flex-wrap items-center gap-2 sm:gap-3">{moduleSwitch}</div>
+            </header>
+            <div className="p-4 sm:p-6 lg:p-8">
+              <Card className="max-w-xl p-5 sm:p-6">
+                <h3 className="text-lg font-semibold">Create a blank monthly report</h3>
+                <p className="mt-2 text-sm text-neutral-400">
+                  Create a new spreadsheet in the Google Drive account you choose. The standard SIP / FCS tabs, including IP Monitoring, come with dates and formulas ready for entry.
+                </p>
+                <form className="mt-5 space-y-4" aria-busy={creation.busy}
+                  onSubmit={e => { e.preventDefault(); if (validYear && googleConfigured) onCreate(Number(year), month); }}>
+                  <div className="grid gap-3 sm:grid-cols-[2fr_1fr]">
+                    <div>
+                      <span className="mb-1.5 block text-xs text-neutral-400">Month</span>
+                      <Select aria-label="Report month" value={month} disabled={creation.busy} onChange={e => setMonth(Number(e.target.value))}>
+                        {MONTHS.map((label, i) => <option key={label} value={i}>{label}</option>)}
+                      </Select>
+                    </div>
+                    <label className="block text-xs text-neutral-400">
+                      Year
+                      <Input className="mt-1.5" type="number" min={1900} max={9999} required value={year}
+                        disabled={creation.busy} onChange={e => setYear(e.target.value)} />
+                    </label>
+                  </div>
+                  {googleLoading && <p role="status" className="text-sm text-neutral-400">Checking Google Sheets setup…</p>}
+                  {!googleConfigured && !googleLoading && (
+                    <p className="text-sm text-amber-300">Ask your app administrator to configure Google Sheets for this app.</p>
+                  )}
+                  <Btn type="submit" disabled={creation.busy || !validYear || !googleConfigured}>
+                    {creation.busy ? <><span className="loader" /> Creating…</> : 'Create blank Google Sheet'}
+                  </Btn>
+                  {creation.error && <p role="alert" className="text-sm text-red-300">{creation.error}</p>}
+                  {creation.result && (
+                    <p role="status" className="text-sm text-neutral-300">
+                      Created <a href={creation.result.url} target="_blank" rel="noopener noreferrer"
+                        className="text-blue-300 underline">{creation.result.title} ↗</a>
+                    </p>
+                  )}
+                </form>
+              </Card>
+            </div>
+          </main>
+        </div>
+      );
+    }
+
     /* ============================================================
        Inline list editor
        ============================================================ */
@@ -7235,7 +7378,7 @@ https://bit.ly/4vrcu64`;
        Formatting Rules
        ============================================================ */
     const RULE_TYPES = [
-      { value: 'maxInRow',   label: 'Highlight max value in row',   desc: 'Per-row maximum across hour columns (Hourly Block only)' },
+      { value: 'maxInRow',   label: 'Highlight max value in row',   desc: 'Highlights the highest numeric reading in each Hourly Block or IP Monitoring row' },
       { value: 'maxInCol',   label: 'Highlight max value in column', desc: 'Per-column maximum down each hour column (Hourly Block only)' },
       { value: 'above',      label: 'Highlight above threshold',    needsThreshold: true },
       { value: 'below',      label: 'Highlight below threshold',    needsThreshold: true },
@@ -7251,7 +7394,7 @@ https://bit.ly/4vrcu64`;
       const add = (target = ruleScope) => {
         const targetSheet = target === '__view_all__' ? '__all__' : target;
         const targetLayout = sheets.find(sheet => sheet.id === targetSheet)?.layout || SIP_LAYOUT_RULE_SCOPES.find(scope => scope.value === targetSheet)?.layout;
-        const defaultType = targetLayout && targetLayout !== 'hourly' ? 'blank' : 'maxInRow';
+        const defaultType = !targetLayout || targetLayout === 'hourly' || targetLayout === 'ip_monitoring' ? 'maxInRow' : 'blank';
         onChange([...rules, {
           id: newId(), type: defaultType, enabled: true,
           color: 'FF166534', fontColor: 'FFFFFFFF', bold: false,
@@ -7295,7 +7438,7 @@ https://bit.ly/4vrcu64`;
               <Btn variant="ghost" size="md" onClick={() => add()}><IconPlus /> Add rule</Btn>
             </div>
             <p className="w-full text-[11px] text-neutral-500">
-              Rules can be global, layout-wide, row-separator-specific, or assigned to one sheet. Unchecked rules are disabled and will not be applied during generation. Max-in-row, max-in-column, weekend, separator, and metric-name rules are hourly-only. Threshold, blank, and zero rules also work on Flat Table, Alarm Log, and IP Monitoring input cells.
+              IP Monitoring highlights the highest hourly reading in each row by default. Add a max-in-row rule for IP Monitoring to customize the color or disable the highlight. Max-in-column, weekend, separator, and metric-name rules are Hourly Block only. Threshold, blank, and zero rules also work on Flat Table, Alarm Log, and IP Monitoring input cells.
             </p>
           </div>
           {rules.length === 0 && (
@@ -13966,9 +14109,10 @@ https://bit.ly/4vrcu64`;
     // Anyone signed in without an assigned role defaults to semi_admin.
     const ROLE_MODULES = {
       admin:      ['sip_fcs', 'bmr', 'bmr_sms', 'whitelist_sms', 'editor', 'rca', 'procedure'],
-      semi_admin: ['whitelist_sms', 'editor', 'rca'],
+      semi_admin: ['sip_fcs', 'whitelist_sms', 'editor', 'rca'],
     };
     const ROLE_LABELS = { admin: 'Admin', semi_admin: 'Semi-admin' };
+    const SIP_FCS_GOOGLE_SETTINGS = ['settings', 'sipFcsGoogle'];
     function isSuperAdminEmail(email) {
       return !!email && SUPER_ADMINS.includes(email.trim().toLowerCase());
     }
@@ -13980,7 +14124,49 @@ https://bit.ly/4vrcu64`;
       return (ROLE_MODULES[role] || ROLE_MODULES.semi_admin).includes(moduleId);
     }
 
-    function UsersAdminPanel({ sync }) {
+    function SipFcsGoogleSettings({ clientId, suggestedClientId, loading, onSaved }) {
+      const [draft, setDraft] = useState(null);
+      const [saving, setSaving] = useState(false);
+      const [message, setMessage] = useState(null);
+      const value = draft ?? (clientId || suggestedClientId);
+      const valid = /^[a-z0-9-]+\.apps\.googleusercontent\.com$/i.test(value.trim());
+      const save = async (e) => {
+        e.preventDefault();
+        if (!valid || loading || saving || !window.__fb || !window.__fbm) return;
+        setSaving(true);
+        setMessage(null);
+        try {
+          const { doc, setDoc } = window.__fbm;
+          await setDoc(doc(window.__fb.db, ...SIP_FCS_GOOGLE_SETTINGS), { clientId: value.trim() });
+          onSaved(value.trim());
+          setMessage({ text: 'Saved. Semi-admins can create blank reports with this OAuth client.' });
+        } catch (error) {
+          setMessage({ error: true, text: syncErrorMessage(error, 'Could not save the shared Google client ID') });
+        } finally {
+          setSaving(false);
+        }
+      };
+      return (
+        <Card className="p-4">
+          <form className="space-y-3" onSubmit={save}>
+            <SectionLabel>SIP / FCS generation for Semi-admins</SectionLabel>
+            <p className="text-xs text-neutral-400">Set the Google OAuth Web Client ID for blank report generation. Each user chooses their own Google Drive account.</p>
+            <label className="block text-xs text-neutral-400">
+              Google OAuth Web Client ID
+              <Input className="mt-1.5" value={value} disabled={loading || saving}
+                onChange={e => { setDraft(e.target.value); setMessage(null); }}
+                placeholder="Your app’s client ID ending in .apps.googleusercontent.com" />
+            </label>
+            <Btn type="submit" size="sm" disabled={!valid || loading || saving}>
+              {saving ? 'Saving…' : 'Save shared Client ID'}
+            </Btn>
+            {message && <p role={message.error ? 'alert' : 'status'} className={`text-xs ${message.error ? 'text-red-300' : 'text-emerald-300'}`}>{message.text}</p>}
+          </form>
+        </Card>
+      );
+    }
+
+    function UsersAdminPanel({ sync, sipFcsGoogle, savedGoogleClientId, onSipFcsGoogleSaved }) {
       const [rows, setRows] = useState([]);
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState(null);
@@ -14043,7 +14229,7 @@ https://bit.ly/4vrcu64`;
       return (
         <div className="space-y-6">
           <div>
-            <SectionLabel hint={`${rows.length} signed-up users · admins see every module · semi-admins see Whitelist SMS + Editor`}>User access</SectionLabel>
+            <SectionLabel hint={`${rows.length} signed-up users`}>User access</SectionLabel>
             <div className="flex flex-wrap items-center gap-2 mb-3">
               <ClearableInput placeholder="Filter by email or UID…" value={filter} onChange={e => setFilter(e.target.value)} onClear={() => setFilter('')} className="w-full max-w-xs" />
               <Btn variant="ghost" size="sm" onClick={load} disabled={loading}>{loading ? 'Loading…' : 'Refresh'}</Btn>
@@ -14116,34 +14302,18 @@ https://bit.ly/4vrcu64`;
             </div>
           </div>
 
+          <SipFcsGoogleSettings key={sync.uid} clientId={sipFcsGoogle.clientId}
+            suggestedClientId={savedGoogleClientId} loading={sipFcsGoogle.loading} onSaved={onSipFcsGoogleSaved} />
           <div className="rounded-lg border border-neutral-800 bg-neutral-950/40 p-4 text-[12px] text-neutral-400 leading-relaxed">
             <div className="text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-2">How roles work</div>
             <ul className="space-y-1.5 list-disc pl-5">
               <li><span className="text-neutral-200">Admin</span> — access to the operational generators, RCA, Editor, and this Users panel.</li>
-              <li><span className="text-neutral-200">Semi-admin</span> — Whitelist SMS and Editor only. Default for every new sign-in.</li>
+              <li><span className="text-neutral-200">Semi-admin</span> — Whitelist SMS, Editor, RCA, and blank SIP / FCS Google Sheet generation. Default for new accounts.</li>
               <li>Emails listed in <code className="text-amber-300 bg-neutral-900 px-1 rounded">SUPER_ADMINS</code> (in <code className="text-neutral-300 bg-neutral-900 px-1 rounded">index.html</code>) are always admin, cannot be demoted, and are the only users who can access the Procedure module.</li>
               <li>Role changes take effect the next time the user signs in or refreshes the page.</li>
             </ul>
             <div className="text-[10px] uppercase tracking-[0.2em] text-neutral-500 mt-4 mb-2">Firestore security rules</div>
-            <p className="mb-2">For this to be safe in production, lock down <code className="text-neutral-300 bg-neutral-900 px-1 rounded">userProfiles</code> so only admins can edit roles:</p>
-            <pre className="overflow-x-auto rounded bg-neutral-950 border border-neutral-900 p-3 text-[11px] font-mono text-neutral-300">{`match /userProfiles/{uid} {
-  function isAdmin() {
-    return request.auth != null
-      && get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.role == 'admin';
-  }
-  allow read:  if request.auth != null && (request.auth.uid == uid || isAdmin());
-  allow create: if request.auth.uid == uid
-    && !('role' in request.resource.data);
-  allow update: if isAdmin()
-    || (request.auth.uid == uid
-        && request.resource.data.role == resource.data.role);
-}
-
-// Shared Whitelist SMS test number database — any signed-in user (admin or
-// semi-admin) may read and write so semi-admins can add numbers too.
-match /shared/whitelistSmsTestNumbers {
-  allow read, write: if request.auth != null;
-}`}</pre>
+            <p>Publish the repository’s <code>firestore.rules</code> so only admins can assign roles or change the shared Google setup.</p>
           </div>
         </div>
       );
@@ -14396,6 +14566,9 @@ match /shared/whitelistSmsTestNumbers {
         role: 'semi_admin',
         message: window.__fb ? null : 'Firebase scripts did not load, so cloud sync is unavailable. Local browser saving still works.',
       });
+      const canEditSipFcs = !window.__fb || (sync.role === 'admin' && !!sync.uid && window.__fb.auth.currentUser?.uid === sync.uid);
+      const [blankSipCreation, setBlankSipCreation] = useState(null);
+      const blankSipRequestRef = useRef(null);
       const [dialog, setDialog] = useState(null);
       // Google Sheets sync — transient connection status only (NOT persisted;
       // the OAuth token lives in memory inside googleSheetsSync). Durable sheet
@@ -14824,6 +14997,8 @@ match /shared/whitelistSmsTestNumbers {
         const { auth } = window.__fb;
         const { onAuthStateChanged, signOut } = window.__fbm;
         const unsub = onAuthStateChanged(auth, async (user) => {
+          blankSipRequestRef.current = null;
+          setBlankSipCreation(null);
           if (!user) {
             hydratedRef.current = false;
             setSync({ status: 'signed-out', uid: null, email: null, role: 'semi_admin', message: null });
@@ -14837,6 +15012,27 @@ match /shared/whitelistSmsTestNumbers {
         });
         return () => unsub();
       }, [hydrateUserState]);
+
+      const [sipFcsGoogle, setSipFcsGoogle] = useState(null);
+      useEffect(() => {
+        const uid = sync.uid;
+        if (!uid || !window.__fb?.db || !window.__fbm) return;
+        const { doc, getDoc } = window.__fbm;
+        let active = true;
+        setSipFcsGoogle({ uid, loading: true, clientId: '' });
+        getDoc(doc(window.__fb.db, ...SIP_FCS_GOOGLE_SETTINGS))
+          .then(snap => {
+            if (active) setSipFcsGoogle({ uid, loading: false, clientId: String(snap.data()?.clientId || '').trim() });
+          })
+          .catch(error => {
+            console.warn('Could not load shared SIP/FCS Google settings', error);
+            if (active) setSipFcsGoogle({ uid, loading: false, clientId: '' });
+          });
+        return () => { active = false; };
+      }, [sync.uid]);
+      const sharedSipFcsGoogle = sipFcsGoogle?.uid === sync.uid ? sipFcsGoogle : { loading: !!sync.uid, clientId: '' };
+      const blankSipOAuthClientId = sharedSipFcsGoogle.clientId || GOOGLE_OAUTH_CLIENT_ID
+        || (stateOwnerUid(state) === sync.uid ? state.googleSheets?.clientId.trim() : '') || '';
 
       // Firebase: debounced write-back on state change (only after hydration)
       useEffect(() => {
@@ -14989,6 +15185,27 @@ match /shared/whitelistSmsTestNumbers {
         setGoogleConn(c => ({ ...c, connected: false, email: '', busyModule: null, error: null }));
       }, []);
 
+      const createBlankSipReport = async (year, month) => {
+        const { auth } = window.__fb || {};
+        const uid = sync.uid;
+        if (!uid || auth?.currentUser?.uid !== uid || sync.role !== 'semi_admin'
+          || sync.status === 'loading' || !blankSipOAuthClientId || blankSipRequestRef.current?.uid === uid) return;
+        const request = { uid };
+        blankSipRequestRef.current = request;
+        const stillSignedIn = () => auth.currentUser?.uid === uid && blankSipRequestRef.current === request;
+        setBlankSipCreation({ uid, busy: true });
+        try {
+          const result = await googleSheetsSync.createBlankSipFcsSheet(year, month, blankSipOAuthClientId, stillSignedIn);
+          if (result && stillSignedIn()) setBlankSipCreation({ uid, busy: false, result });
+        } catch (error) {
+          if (stillSignedIn()) {
+            setBlankSipCreation({ uid, busy: false, error: error?.message || 'Could not create the Google Sheet.' });
+          }
+        } finally {
+          if (blankSipRequestRef.current === request) blankSipRequestRef.current = null;
+        }
+      };
+
       // Display name for a module's destination spreadsheet. Never triggers an
       // OAuth popup: with no live token it falls back to the file id, so the
       // confirmation still identifies the workbook it is about to rebuild.
@@ -15004,6 +15221,7 @@ match /shared/whitelistSmsTestNumbers {
       // Later the caller can either append one selected missing tab or explicitly
       // replace every checked existing tab; unchecked tabs stay untouched.
       const syncModuleToSheets = useCallback(async (moduleId, { interactive = false, onlyTabTitle = '', onlyTabTitles = [], replaceExisting = false, fastValues = false, createFresh = false } = {}) => {
+        if (moduleId === 'sip_fcs' && !canEditSipFcs) return;
         const conf = GOOGLE_SYNC_MODULES[moduleId];
         if (!conf) return;
         if (!googleSheetsSync.isConfigured()) {
@@ -15281,7 +15499,7 @@ ${tabLine}
           setToast({ type: 'err', msg: 'Google Sheets sync failed: ' + (e.message || e) + permissionHint });
           throw e;
         }
-      }, []);
+      }, [canEditSipFcs]);
 
       const showToast = useCallback((type, msg) => {
         setToast({ type, msg });
@@ -15295,7 +15513,7 @@ ${tabLine}
       // SIP/FCS, BMR VOIP and BMR SMS workbooks into a "Generator Backups" Drive
       // folder, and drops a local IndexedDB snapshot too.
       const runDriveBackup = useCallback(async ({ manual = false } = {}) => {
-        if (backupBusyRef.current) return;
+        if (backupBusyRef.current || !canEditSipFcs) return;
         if (!googleSheetsSync.isConfigured()) {
           if (manual) showToast('err', 'Set the Google OAuth Client ID first (in the Google Sheets sync panel).');
           return;
@@ -15380,7 +15598,7 @@ ${tabLine}
         } finally {
           backupBusyRef.current = false;
         }
-      }, [showToast]);
+      }, [canEditSipFcs, showToast]);
 
       // Open Google's folder chooser and remember the pick as the backup
       // destination. Picking is also the act that grants this app drive.file
@@ -15408,6 +15626,7 @@ ${tabLine}
       // apart from "you cannot bind a script to a file you do not own". This
       // reports the raw error and names both accounts involved.
       const installPasteSum = useCallback(async () => {
+        if (!canEditSipFcs) return;
         const st = stateRef.current || DEFAULT_STATE;
         const fileId = st.googleSheets?.targetSheetIds?.sip_fcs || st.googleSheets?.sheetIds?.sip_fcs || '';
         if (!fileId) { showToast('err', 'Set or create the SIP/FCS destination Google Sheet first.'); return; }
@@ -15441,7 +15660,7 @@ ${tabLine}
           }));
           showToast('err', 'Paste-to-sum failed: ' + detail);
         }
-      }, [showToast]);
+      }, [canEditSipFcs, showToast]);
 
       const clearBackupFolder = useCallback(() => {
         setState(s => ({ ...s, googleSheets: { ...(s.googleSheets || {}), backupDestId: '', backupDestName: '' } }));
@@ -15474,7 +15693,7 @@ ${tabLine}
       // session it tries a SILENT reconnect first (no popup); if that fails it
       // just waits — the manual "Back up now" button and next open still work.
       useEffect(() => {
-        if (!hydratedRef.current) return;
+        if (!hydratedRef.current || !canEditSipFcs) return;
         if (state.backup?.enabled === false) return;
         if (!googleSheetsSync.isConfigured()) return;
         const now = new Date();
@@ -15493,9 +15712,10 @@ ${tabLine}
           if (!cancelled) runDriveBackup({ manual: false }).catch(() => {});
         }, 4000);
         return () => { cancelled = true; clearTimeout(t); };
-      }, [googleConn.connected, state.backup?.lastWeekKey, state.backup?.enabled, runDriveBackup]);
+      }, [canEditSipFcs, googleConn.connected, state.backup?.lastWeekKey, state.backup?.enabled, runDriveBackup]);
 
       const onGenerate = async () => {
+        if (state.module === 'sip_fcs' && !canEditSipFcs) return;
         setBusy(true);
         try {
           if (state.module === 'editor') {
@@ -15812,7 +16032,8 @@ ${tabLine}
               </header>
               <div className="p-8 max-w-5xl w-full">
                 <div className="anim-fade-in">
-                  <UsersAdminPanel sync={sync} />
+                  <UsersAdminPanel sync={sync} sipFcsGoogle={sharedSipFcsGoogle} savedGoogleClientId={googleClientId || GOOGLE_OAUTH_CLIENT_ID}
+                    onSipFcsGoogleSaved={clientId => setSipFcsGoogle({ uid: sync.uid, loading: false, clientId })} />
                 </div>
               </div>
               <footer className="mt-auto border-t border-neutral-900 px-8 py-4 flex items-center justify-between text-[11px] text-neutral-600">
@@ -16172,6 +16393,22 @@ ${tabLine}
             {window.__fb && !sync.uid && sync.status !== 'connecting' && <AuthModal />}
             <Dialog dialog={dialog} onResolve={resolveDialog} />
           </div>
+        );
+      }
+
+      if (!canEditSipFcs) {
+        return (
+          <>
+            <BlankSipFcsWorkspace key={sync.uid} moduleSwitch={ModuleSwitch} sync={sync}
+              theme={state.theme || 'dark'} onToggleTheme={() => setState(s => ({ ...s, theme: s.theme === 'light' ? 'dark' : 'light' }))}
+              googleConfigured={!!sync.uid && !!blankSipOAuthClientId && sync.status !== 'loading'}
+              googleLoading={sync.status === 'loading' || (!blankSipOAuthClientId && sharedSipFcsGoogle.loading)}
+              creation={blankSipCreation?.uid === sync.uid ? blankSipCreation : {}}
+              onCreate={createBlankSipReport} />
+            <Toast toast={toast} onClose={() => setToast(null)} />
+            {window.__fb && !sync.uid && sync.status !== 'connecting' && <AuthModal />}
+            <Dialog dialog={dialog} onResolve={resolveDialog} />
+          </>
         );
       }
 

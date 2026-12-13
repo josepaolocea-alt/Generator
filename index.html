@@ -3490,6 +3490,14 @@ async function generateWorkbook(state) {
   saveAs(blob, filename);
   return filename;
 }
+async function buildBlankSipFcsReport(year, month) {
+  if (!Number.isInteger(year) || year < 1900 || year > 9999 || !Number.isInteger(month) || month < 0 || month >= MONTHS.length) {
+    throw new Error("Choose a valid month and enter a four-digit year.");
+  }
+  const sheets = [...DEFAULT_SHEETS, { id: "s_ip_monitoring", name: "IP Monitoring", layout: "ip_monitoring", active: true }];
+  const { blob } = await buildSipFcsBlob({ year, month, sheets, rules: [], includeIndex: true, changelog: "" });
+  return { title: `${MONTHS[month]} ${year} SIP FCS Hourly Record`, blob };
+}
 const SIP_LAYOUT_RULE_SCOPES = [
   { value: "__layout_alarm__", label: "Global rules for all Alarm Log", layout: "alarm" },
   { value: "__layout_hourly__", label: "Global rules for all Hourly Block", layout: "hourly" },
@@ -3527,6 +3535,15 @@ function sipRuleStyle(rule, fallbackColor = "FF166534") {
     fill: { type: "pattern", pattern: "solid", bgColor: { argb: rule.color || fallbackColor } },
     font: { bold: !!rule.bold, color: { argb: rule.fontColor || "FFFFFFFF" } }
   };
+}
+function addSipRowMaxRule(ws, firstCol, lastCol, startRow, endRow, style, priority, rowCondition) {
+  const cell = `${firstCol}${startRow}`;
+  const rowRange = `$${firstCol}${startRow}:$${lastCol}${startRow}`;
+  const conditions = [rowCondition, `ISNUMBER(${cell})`, `${cell}=MAX(${rowRange})`].filter(Boolean);
+  ws.addConditionalFormatting({
+    ref: `${cell}:${lastCol}${endRow}`,
+    rules: [{ type: "expression", formulae: [`AND(${conditions.join(",")})`], style, priority }]
+  });
 }
 function applyTabularSheetRules(ws, sheet, allRules, dataStartRow, dataEndRow, lastColumn, firstColumn = 1) {
   if (dataEndRow < dataStartRow || lastColumn < firstColumn) return;
@@ -3674,15 +3691,7 @@ function buildHourlySheet(ws, s, year, month, allRules) {
       };
       const priority = 10 + idx;
       if (r.type === "maxInRow") {
-        ws.addConditionalFormatting({
-          ref: dataRange,
-          rules: [{
-            type: "expression",
-            formulae: [`AND(ISNUMBER(${firstCol}${dataStartRow}),${firstCol}${dataStartRow}=MAX($${firstCol}${dataStartRow}:$${lastCol}${dataStartRow}))`],
-            style,
-            priority
-          }]
-        });
+        addSipRowMaxRule(ws, firstCol, lastCol, dataStartRow, dataEndRow, style, priority);
       } else if (r.type === "maxInCol") {
         ws.addConditionalFormatting({
           ref: dataRange,
@@ -3875,7 +3884,8 @@ function buildIpMonitoringSheet(ws, sheet, year, month, allRules) {
   ws.getColumn(3).width = 18;
   for (let col = firstHourCol; col <= totalCols; col++) ws.getColumn(col).width = 7;
   ws.views = [{ state: "frozen", ySplit: header.number, ...hasNote ? {} : { xSplit: 3 }, showGridLines: false }];
-  let row = header.number + 1;
+  const firstDataRow = header.number + 1;
+  let row = firstDataRow;
   for (let day = 1; day <= days; day++) {
     const dateRow = row;
     for (const site of sites) {
@@ -3925,6 +3935,23 @@ function buildIpMonitoringSheet(ws, sheet, year, month, allRules) {
       row++;
     }
   }
+  if (row === firstDataRow) return;
+  const rules = rulesForSheet(allRules, sheet);
+  const maxRules = rules.map((rule, index) => ({ rule, index })).filter(({ rule }) => rule.type === "maxInRow");
+  if (!maxRules.length) maxRules.push({ rule: { enabled: true }, index: rules.length });
+  maxRules.forEach(({ rule, index }) => {
+    if (!rule.enabled) return;
+    addSipRowMaxRule(
+      ws,
+      colLetter(firstHourCol),
+      colLetter(totalCols),
+      firstDataRow,
+      row - 1,
+      sipRuleStyle(rule),
+      10 + index,
+      `$C${firstDataRow}<>""`
+    );
+  });
 }
 function buildFlatSheet(ws, s, year, month, allRules) {
   const cols = visibleLabels(s.columns);
@@ -4976,7 +5003,39 @@ const googleSheetsSync = (() => {
     return response;
   }
   async function createSheet(name, blob, operation = "creating the Google Sheet") {
-    const token = await getToken();
+    return uploadNewSheet(name, blob, await getToken(), operation);
+  }
+  function authorizeNewSheet(oauthClientId) {
+    return new Promise((resolve, reject) => {
+      if (!oauthClientId) {
+        reject(new Error("The Google Sheets connection has not been configured."));
+        return;
+      }
+      if (!gisReady()) {
+        reject(new Error("Google sign-in has not loaded yet. Try again in a moment."));
+        return;
+      }
+      const client = window.google.accounts.oauth2.initTokenClient({
+        client_id: oauthClientId,
+        scope: GOOGLE_DRIVE_SCOPE,
+        include_granted_scopes: false,
+        callback: (response) => {
+          if (response.error) {
+            reject(new Error(response.error_description || response.error));
+          } else if (!response.access_token || !String(response.scope || "").split(/\s+/).includes(GOOGLE_DRIVE_SCOPE)) {
+            reject(new Error("Allow Google Drive access to create your spreadsheet."));
+          } else {
+            resolve(response.access_token);
+          }
+        },
+        error_callback: ({ type }) => reject(new Error(
+          type === "popup_closed" ? "Google sign-in was canceled." : "Could not open Google sign-in. Allow pop-ups and try again."
+        ))
+      });
+      client.requestAccessToken({ prompt: "select_account" });
+    });
+  }
+  async function uploadNewSheet(name, blob, token, operation = "creating the Google Sheet") {
     const metadata = { name, mimeType: "application/vnd.google-apps.spreadsheet" };
     const attempts = 4;
     let response;
@@ -5816,7 +5875,15 @@ function onEdit(e) {
       }
     });
   }
-  return { isConfigured, setClientId, gisReady, getToken, connect, silentConnect, disconnect, isConnected, email, createSheet, appendMissingTabs, replaceExistingTabs, updateValuesInPlace, trimSheetGrids, installSipFcsPasteSum, sheetUrl, spreadsheetTitle, loadSpreadsheetTitle, ensureFolder, uploadRawFile, folderUrl, folderMeta, setPickerApiKey, hasPickerKey, pickFolder };
+  async function createBlankSipFcsSheet(year, month, oauthClientId, stillSignedIn) {
+    const token = await authorizeNewSheet(oauthClientId);
+    if (!stillSignedIn()) return null;
+    const { title, blob } = await buildBlankSipFcsReport(year, month);
+    if (!stillSignedIn()) return null;
+    const fileId = await uploadNewSheet(title, blob, token);
+    return stillSignedIn() ? { title, url: sheetUrl(fileId) } : null;
+  }
+  return { isConfigured, setClientId, gisReady, getToken, connect, silentConnect, disconnect, isConnected, email, createSheet, createBlankSipFcsSheet, appendMissingTabs, replaceExistingTabs, updateValuesInPlace, trimSheetGrids, installSipFcsPasteSum, sheetUrl, spreadsheetTitle, loadSpreadsheetTitle, ensureFolder, uploadRawFile, folderUrl, folderMeta, setPickerApiKey, hasPickerKey, pickFolder };
 })();
 const backupStore = /* @__PURE__ */ (() => {
   const DB_NAME = "mrg_backups", STORE = "snapshots", MAX = 15;
@@ -8166,6 +8233,60 @@ function Sidebar({ state, setState, onGenerate, busy, sync, onRetrySync, gsheets
     }
   ), /* @__PURE__ */ React.createElement(Btn, { variant: "primary", size: "lg", onClick: onGenerate, disabled: busy, className: "w-full" }, busy ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "loader" }), " Generating…") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(IconDownload, null), " Generate ", MONTHS[month], " ", year)), /* @__PURE__ */ React.createElement("p", { className: "text-[10px] text-neutral-600 text-center font-mono" }, ".xlsx · Google Sheets compatible")));
 }
+function BlankSipFcsWorkspace({ moduleSwitch, sync, theme, onToggleTheme, googleConfigured, googleLoading, creation, onCreate }) {
+  const today = /* @__PURE__ */ new Date();
+  const [month, setMonth] = useState(today.getMonth());
+  const [year, setYear] = useState(String(today.getFullYear()));
+  const validYear = /^\d{4}$/.test(year) && Number(year) >= 1900;
+  return /* @__PURE__ */ React.createElement("div", { className: "flex min-h-screen text-neutral-100" }, /* @__PURE__ */ React.createElement("aside", { className: "w-[320px] shrink-0 border-r border-neutral-900 bg-[#17171a] h-screen sticky top-0 flex flex-col" }, /* @__PURE__ */ React.createElement("div", { className: "p-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement(SyncBadge, { sync }), /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      type: "button",
+      onClick: onToggleTheme,
+      className: "inline-flex items-center gap-1.5 rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 text-xs text-neutral-400 hover:text-neutral-100"
+    },
+    theme === "dark" ? /* @__PURE__ */ React.createElement(IconSun, null) : /* @__PURE__ */ React.createElement(IconMoon, null),
+    theme === "dark" ? "Light" : "Dark"
+  )), /* @__PURE__ */ React.createElement("h1", { className: "text-[17px] font-bold tracking-tight" }, "Monthly Report Generator"), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-xs text-neutral-500" }, "Semi-admin · Generate only"), /* @__PURE__ */ React.createElement(AccountChip, { sync }))), /* @__PURE__ */ React.createElement("main", { className: "flex-1 min-w-0 flex flex-col" }, /* @__PURE__ */ React.createElement("header", { className: "app-topbar flex flex-wrap items-start justify-between gap-4 sticky z-10" }, /* @__PURE__ */ React.createElement("div", { className: "app-title-block" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-1" }, "Module"), /* @__PURE__ */ React.createElement("h2", { className: "text-[22px] font-bold tracking-tight" }, "SIP / FCS")), /* @__PURE__ */ React.createElement("div", { className: "app-header-controls flex flex-wrap items-center gap-2 sm:gap-3" }, moduleSwitch)), /* @__PURE__ */ React.createElement("div", { className: "p-4 sm:p-6 lg:p-8" }, /* @__PURE__ */ React.createElement(Card, { className: "max-w-xl p-5 sm:p-6" }, /* @__PURE__ */ React.createElement("h3", { className: "text-lg font-semibold" }, "Create a blank monthly report"), /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-sm text-neutral-400" }, "Create a new spreadsheet in the Google Drive account you choose. The standard SIP / FCS tabs, including IP Monitoring, come with dates and formulas ready for entry."), /* @__PURE__ */ React.createElement(
+    "form",
+    {
+      className: "mt-5 space-y-4",
+      "aria-busy": creation.busy,
+      onSubmit: (e) => {
+        e.preventDefault();
+        if (validYear && googleConfigured) onCreate(Number(year), month);
+      }
+    },
+    /* @__PURE__ */ React.createElement("div", { className: "grid gap-3 sm:grid-cols-[2fr_1fr]" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", { className: "mb-1.5 block text-xs text-neutral-400" }, "Month"), /* @__PURE__ */ React.createElement(Select, { "aria-label": "Report month", value: month, disabled: creation.busy, onChange: (e) => setMonth(Number(e.target.value)) }, MONTHS.map((label, i) => /* @__PURE__ */ React.createElement("option", { key: label, value: i }, label)))), /* @__PURE__ */ React.createElement("label", { className: "block text-xs text-neutral-400" }, "Year", /* @__PURE__ */ React.createElement(
+      Input,
+      {
+        className: "mt-1.5",
+        type: "number",
+        min: 1900,
+        max: 9999,
+        required: true,
+        value: year,
+        disabled: creation.busy,
+        onChange: (e) => setYear(e.target.value)
+      }
+    ))),
+    googleLoading && /* @__PURE__ */ React.createElement("p", { role: "status", className: "text-sm text-neutral-400" }, "Checking Google Sheets setup…"),
+    !googleConfigured && !googleLoading && /* @__PURE__ */ React.createElement("p", { className: "text-sm text-amber-300" }, "Ask your app administrator to configure Google Sheets for this app."),
+    /* @__PURE__ */ React.createElement(Btn, { type: "submit", disabled: creation.busy || !validYear || !googleConfigured }, creation.busy ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "loader" }), " Creating…") : "Create blank Google Sheet"),
+    creation.error && /* @__PURE__ */ React.createElement("p", { role: "alert", className: "text-sm text-red-300" }, creation.error),
+    creation.result && /* @__PURE__ */ React.createElement("p", { role: "status", className: "text-sm text-neutral-300" }, "Created ", /* @__PURE__ */ React.createElement(
+      "a",
+      {
+        href: creation.result.url,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        className: "text-blue-300 underline"
+      },
+      creation.result.title,
+      " ↗"
+    ))
+  )))));
+}
 function ListEditor({ items, onChange, placeholder = "New item", label = "item", withDropdown = false, withColor = false }) {
   const [draft, setDraft] = useState("");
   const [dragIndex, setDragIndex] = useState(null);
@@ -8625,7 +8746,7 @@ function SheetEditor({ sheet, onChange, onDelete, onDuplicate, year, month }) {
   )));
 }
 const RULE_TYPES = [
-  { value: "maxInRow", label: "Highlight max value in row", desc: "Per-row maximum across hour columns (Hourly Block only)" },
+  { value: "maxInRow", label: "Highlight max value in row", desc: "Highlights the highest numeric reading in each Hourly Block or IP Monitoring row" },
   { value: "maxInCol", label: "Highlight max value in column", desc: "Per-column maximum down each hour column (Hourly Block only)" },
   { value: "above", label: "Highlight above threshold", needsThreshold: true },
   { value: "below", label: "Highlight below threshold", needsThreshold: true },
@@ -8640,7 +8761,7 @@ function FormattingRules({ rules, sheets, onChange }) {
   const add = (target = ruleScope) => {
     const targetSheet = target === "__view_all__" ? "__all__" : target;
     const targetLayout = sheets.find((sheet) => sheet.id === targetSheet)?.layout || SIP_LAYOUT_RULE_SCOPES.find((scope) => scope.value === targetSheet)?.layout;
-    const defaultType = targetLayout && targetLayout !== "hourly" ? "blank" : "maxInRow";
+    const defaultType = !targetLayout || targetLayout === "hourly" || targetLayout === "ip_monitoring" ? "maxInRow" : "blank";
     onChange([...rules, {
       id: newId(),
       type: defaultType,
@@ -8665,7 +8786,7 @@ function FormattingRules({ rules, sheets, onChange }) {
   };
   const scopedRules = rules.map((rule, index) => ({ rule, index })).filter(({ rule }) => sipRuleScopeMatches(rule, ruleScope));
   const scopeLabel = ruleScope === "__view_all__" ? "all rules" : ruleScope === "__all__" ? "all sheets" : SIP_LAYOUT_RULE_SCOPES.find((scope) => scope.value === ruleScope)?.label || sheets.find((sheet) => sheet.id === ruleScope)?.name || "selected sheet";
-  return /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-end justify-between gap-3 rounded-md border border-neutral-900 bg-neutral-950/60 p-3" }, /* @__PURE__ */ React.createElement("div", { className: "w-full max-w-sm" }, /* @__PURE__ */ React.createElement("label", { className: "mb-1 block text-[10px] uppercase tracking-wide text-neutral-500" }, "Rule set"), /* @__PURE__ */ React.createElement(Select, { value: ruleScope, onChange: (e) => setRuleScope(e.target.value) }, /* @__PURE__ */ React.createElement("option", { value: "__view_all__" }, "All rules"), /* @__PURE__ */ React.createElement("option", { value: "__all__" }, "Global rules - all sheets"), SIP_LAYOUT_RULE_SCOPES.map((scope) => /* @__PURE__ */ React.createElement("option", { key: scope.value, value: scope.value }, scope.label)), sheets.map((sheet) => /* @__PURE__ */ React.createElement("option", { key: sheet.id, value: sheet.id }, sheet.name)))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 pb-0.5" }, /* @__PURE__ */ React.createElement(Pill, null, scopedRules.filter(({ rule }) => rule.enabled).length, " enabled"), /* @__PURE__ */ React.createElement(Pill, { tone: "muted" }, scopedRules.length, " shown"), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add() }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), /* @__PURE__ */ React.createElement("p", { className: "w-full text-[11px] text-neutral-500" }, "Rules can be global, layout-wide, row-separator-specific, or assigned to one sheet. Unchecked rules are disabled and will not be applied during generation. Max-in-row, max-in-column, weekend, separator, and metric-name rules are hourly-only. Threshold, blank, and zero rules also work on Flat Table, Alarm Log, and IP Monitoring input cells.")), rules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-12 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No formatting rules yet"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add rules to highlight peaks, flag missing data, mark weekends, etc."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add your first rule")), rules.length > 0 && scopedRules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-10 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No rules for ", scopeLabel), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add a rule here to keep this sheet's formatting separate."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), scopedRules.map(({ rule: r, index: idx }, displayIdx) => {
+  return /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-end justify-between gap-3 rounded-md border border-neutral-900 bg-neutral-950/60 p-3" }, /* @__PURE__ */ React.createElement("div", { className: "w-full max-w-sm" }, /* @__PURE__ */ React.createElement("label", { className: "mb-1 block text-[10px] uppercase tracking-wide text-neutral-500" }, "Rule set"), /* @__PURE__ */ React.createElement(Select, { value: ruleScope, onChange: (e) => setRuleScope(e.target.value) }, /* @__PURE__ */ React.createElement("option", { value: "__view_all__" }, "All rules"), /* @__PURE__ */ React.createElement("option", { value: "__all__" }, "Global rules - all sheets"), SIP_LAYOUT_RULE_SCOPES.map((scope) => /* @__PURE__ */ React.createElement("option", { key: scope.value, value: scope.value }, scope.label)), sheets.map((sheet) => /* @__PURE__ */ React.createElement("option", { key: sheet.id, value: sheet.id }, sheet.name)))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 pb-0.5" }, /* @__PURE__ */ React.createElement(Pill, null, scopedRules.filter(({ rule }) => rule.enabled).length, " enabled"), /* @__PURE__ */ React.createElement(Pill, { tone: "muted" }, scopedRules.length, " shown"), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add() }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), /* @__PURE__ */ React.createElement("p", { className: "w-full text-[11px] text-neutral-500" }, "IP Monitoring highlights the highest hourly reading in each row by default. Add a max-in-row rule for IP Monitoring to customize the color or disable the highlight. Max-in-column, weekend, separator, and metric-name rules are Hourly Block only. Threshold, blank, and zero rules also work on Flat Table, Alarm Log, and IP Monitoring input cells.")), rules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-12 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No formatting rules yet"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add rules to highlight peaks, flag missing data, mark weekends, etc."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add your first rule")), rules.length > 0 && scopedRules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-10 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No rules for ", scopeLabel), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add a rule here to keep this sheet's formatting separate."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), scopedRules.map(({ rule: r, index: idx }, displayIdx) => {
     const typeDef = RULE_TYPES.find((t) => t.value === r.type);
     return /* @__PURE__ */ React.createElement(Card, { key: r.id, className: "p-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3 mb-4" }, /* @__PURE__ */ React.createElement(
       "input",
@@ -13511,9 +13632,10 @@ function normalizeAppState(raw = {}, options = {}) {
 }
 const ROLE_MODULES = {
   admin: ["sip_fcs", "bmr", "bmr_sms", "whitelist_sms", "editor", "rca", "procedure"],
-  semi_admin: ["whitelist_sms", "editor", "rca"]
+  semi_admin: ["sip_fcs", "whitelist_sms", "editor", "rca"]
 };
 const ROLE_LABELS = { admin: "Admin", semi_admin: "Semi-admin" };
+const SIP_FCS_GOOGLE_SETTINGS = ["settings", "sipFcsGoogle"];
 function isSuperAdminEmail(email) {
   return !!email && SUPER_ADMINS.includes(email.trim().toLowerCase());
 }
@@ -13524,7 +13646,43 @@ function effectiveRole(email, dbRole) {
 function moduleAllowed(moduleId, role) {
   return (ROLE_MODULES[role] || ROLE_MODULES.semi_admin).includes(moduleId);
 }
-function UsersAdminPanel({ sync }) {
+function SipFcsGoogleSettings({ clientId, suggestedClientId, loading, onSaved }) {
+  const [draft, setDraft] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState(null);
+  const value = draft ?? (clientId || suggestedClientId);
+  const valid = /^[a-z0-9-]+\.apps\.googleusercontent\.com$/i.test(value.trim());
+  const save = async (e) => {
+    e.preventDefault();
+    if (!valid || loading || saving || !window.__fb || !window.__fbm) return;
+    setSaving(true);
+    setMessage(null);
+    try {
+      const { doc, setDoc } = window.__fbm;
+      await setDoc(doc(window.__fb.db, ...SIP_FCS_GOOGLE_SETTINGS), { clientId: value.trim() });
+      onSaved(value.trim());
+      setMessage({ text: "Saved. Semi-admins can create blank reports with this OAuth client." });
+    } catch (error) {
+      setMessage({ error: true, text: syncErrorMessage(error, "Could not save the shared Google client ID") });
+    } finally {
+      setSaving(false);
+    }
+  };
+  return /* @__PURE__ */ React.createElement(Card, { className: "p-4" }, /* @__PURE__ */ React.createElement("form", { className: "space-y-3", onSubmit: save }, /* @__PURE__ */ React.createElement(SectionLabel, null, "SIP / FCS generation for Semi-admins"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-400" }, "Set the Google OAuth Web Client ID for blank report generation. Each user chooses their own Google Drive account."), /* @__PURE__ */ React.createElement("label", { className: "block text-xs text-neutral-400" }, "Google OAuth Web Client ID", /* @__PURE__ */ React.createElement(
+    Input,
+    {
+      className: "mt-1.5",
+      value,
+      disabled: loading || saving,
+      onChange: (e) => {
+        setDraft(e.target.value);
+        setMessage(null);
+      },
+      placeholder: "Your app’s client ID ending in .apps.googleusercontent.com"
+    }
+  )), /* @__PURE__ */ React.createElement(Btn, { type: "submit", size: "sm", disabled: !valid || loading || saving }, saving ? "Saving…" : "Save shared Client ID"), message && /* @__PURE__ */ React.createElement("p", { role: message.error ? "alert" : "status", className: `text-xs ${message.error ? "text-red-300" : "text-emerald-300"}` }, message.text)));
+}
+function UsersAdminPanel({ sync, sipFcsGoogle, savedGoogleClientId, onSipFcsGoogleSaved }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -13585,7 +13743,7 @@ function UsersAdminPanel({ sync }) {
   const formatDate = (ms) => ms ? new Date(ms).toLocaleString() : "—";
   const term = filter.trim().toLowerCase();
   const visible = term ? rows.filter((r) => (r.email || "").toLowerCase().includes(term) || (r.uid || "").toLowerCase().includes(term)) : rows;
-  return /* @__PURE__ */ React.createElement("div", { className: "space-y-6" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(SectionLabel, { hint: `${rows.length} signed-up users · admins see every module · semi-admins see Whitelist SMS + Editor` }, "User access"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 mb-3" }, /* @__PURE__ */ React.createElement(ClearableInput, { placeholder: "Filter by email or UID…", value: filter, onChange: (e) => setFilter(e.target.value), onClear: () => setFilter(""), className: "w-full max-w-xs" }), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "sm", onClick: load, disabled: loading }, loading ? "Loading…" : "Refresh")), error && /* @__PURE__ */ React.createElement("div", { className: "rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-[12px] text-red-300 mb-3" }, error), /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-neutral-800 overflow-hidden" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-sm" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-neutral-950/60 text-[10px] uppercase tracking-[0.2em] text-neutral-500" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium" }, "Email"), /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium" }, "Role"), /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium hidden md:table-cell" }, "Last updated"), /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium hidden lg:table-cell" }, "UID"))), /* @__PURE__ */ React.createElement("tbody", null, loading && /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { colSpan: 4, className: "px-4 py-6 text-center text-neutral-500 text-xs" }, "Loading users…")), !loading && visible.length === 0 && /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { colSpan: 4, className: "px-4 py-6 text-center text-neutral-500 text-xs" }, rows.length === 0 ? "No user profiles yet. Users appear here after they sign in for the first time." : "No users match this filter.")), !loading && visible.map((r) => {
+  return /* @__PURE__ */ React.createElement("div", { className: "space-y-6" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(SectionLabel, { hint: `${rows.length} signed-up users` }, "User access"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 mb-3" }, /* @__PURE__ */ React.createElement(ClearableInput, { placeholder: "Filter by email or UID…", value: filter, onChange: (e) => setFilter(e.target.value), onClear: () => setFilter(""), className: "w-full max-w-xs" }), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "sm", onClick: load, disabled: loading }, loading ? "Loading…" : "Refresh")), error && /* @__PURE__ */ React.createElement("div", { className: "rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-[12px] text-red-300 mb-3" }, error), /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-neutral-800 overflow-hidden" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-sm" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-neutral-950/60 text-[10px] uppercase tracking-[0.2em] text-neutral-500" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium" }, "Email"), /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium" }, "Role"), /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium hidden md:table-cell" }, "Last updated"), /* @__PURE__ */ React.createElement("th", { className: "text-left px-4 py-2.5 font-medium hidden lg:table-cell" }, "UID"))), /* @__PURE__ */ React.createElement("tbody", null, loading && /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { colSpan: 4, className: "px-4 py-6 text-center text-neutral-500 text-xs" }, "Loading users…")), !loading && visible.length === 0 && /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { colSpan: 4, className: "px-4 py-6 text-center text-neutral-500 text-xs" }, rows.length === 0 ? "No user profiles yet. Users appear here after they sign in for the first time." : "No users match this filter.")), !loading && visible.map((r) => {
     const isSelf = r.uid === sync.uid;
     const isSuper = isSuperAdminEmail(r.email);
     const effective = effectiveRole(r.email, r.dbRole);
@@ -13601,24 +13759,16 @@ function UsersAdminPanel({ sync }) {
       /* @__PURE__ */ React.createElement("option", { value: "semi_admin" }, ROLE_LABELS.semi_admin),
       /* @__PURE__ */ React.createElement("option", { value: "admin" }, ROLE_LABELS.admin)
     ), savingUid === r.uid && /* @__PURE__ */ React.createElement("span", { className: "loader text-neutral-400" }), isSelf && /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-neutral-600" }, "can't change own role"))), /* @__PURE__ */ React.createElement("td", { className: "px-4 py-3 align-middle hidden md:table-cell text-xs text-neutral-500" }, formatDate(r.updatedAt || r.createdAt)), /* @__PURE__ */ React.createElement("td", { className: "px-4 py-3 align-middle hidden lg:table-cell text-[11px] font-mono text-neutral-600 truncate max-w-[200px]", title: r.uid }, r.uid));
-  }))))), /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-neutral-800 bg-neutral-950/40 p-4 text-[12px] text-neutral-400 leading-relaxed" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-2" }, "How roles work"), /* @__PURE__ */ React.createElement("ul", { className: "space-y-1.5 list-disc pl-5" }, /* @__PURE__ */ React.createElement("li", null, /* @__PURE__ */ React.createElement("span", { className: "text-neutral-200" }, "Admin"), " — access to the operational generators, RCA, Editor, and this Users panel."), /* @__PURE__ */ React.createElement("li", null, /* @__PURE__ */ React.createElement("span", { className: "text-neutral-200" }, "Semi-admin"), " — Whitelist SMS and Editor only. Default for every new sign-in."), /* @__PURE__ */ React.createElement("li", null, "Emails listed in ", /* @__PURE__ */ React.createElement("code", { className: "text-amber-300 bg-neutral-900 px-1 rounded" }, "SUPER_ADMINS"), " (in ", /* @__PURE__ */ React.createElement("code", { className: "text-neutral-300 bg-neutral-900 px-1 rounded" }, "index.html"), ") are always admin, cannot be demoted, and are the only users who can access the Procedure module."), /* @__PURE__ */ React.createElement("li", null, "Role changes take effect the next time the user signs in or refreshes the page.")), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mt-4 mb-2" }, "Firestore security rules"), /* @__PURE__ */ React.createElement("p", { className: "mb-2" }, "For this to be safe in production, lock down ", /* @__PURE__ */ React.createElement("code", { className: "text-neutral-300 bg-neutral-900 px-1 rounded" }, "userProfiles"), " so only admins can edit roles:"), /* @__PURE__ */ React.createElement("pre", { className: "overflow-x-auto rounded bg-neutral-950 border border-neutral-900 p-3 text-[11px] font-mono text-neutral-300" }, `match /userProfiles/{uid} {
-  function isAdmin() {
-    return request.auth != null
-      && get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.role == 'admin';
-  }
-  allow read:  if request.auth != null && (request.auth.uid == uid || isAdmin());
-  allow create: if request.auth.uid == uid
-    && !('role' in request.resource.data);
-  allow update: if isAdmin()
-    || (request.auth.uid == uid
-        && request.resource.data.role == resource.data.role);
-}
-
-// Shared Whitelist SMS test number database — any signed-in user (admin or
-// semi-admin) may read and write so semi-admins can add numbers too.
-match /shared/whitelistSmsTestNumbers {
-  allow read, write: if request.auth != null;
-}`)));
+  }))))), /* @__PURE__ */ React.createElement(
+    SipFcsGoogleSettings,
+    {
+      key: sync.uid,
+      clientId: sipFcsGoogle.clientId,
+      suggestedClientId: savedGoogleClientId,
+      loading: sipFcsGoogle.loading,
+      onSaved: onSipFcsGoogleSaved
+    }
+  ), /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-neutral-800 bg-neutral-950/40 p-4 text-[12px] text-neutral-400 leading-relaxed" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-2" }, "How roles work"), /* @__PURE__ */ React.createElement("ul", { className: "space-y-1.5 list-disc pl-5" }, /* @__PURE__ */ React.createElement("li", null, /* @__PURE__ */ React.createElement("span", { className: "text-neutral-200" }, "Admin"), " — access to the operational generators, RCA, Editor, and this Users panel."), /* @__PURE__ */ React.createElement("li", null, /* @__PURE__ */ React.createElement("span", { className: "text-neutral-200" }, "Semi-admin"), " — Whitelist SMS, Editor, RCA, and blank SIP / FCS Google Sheet generation. Default for new accounts."), /* @__PURE__ */ React.createElement("li", null, "Emails listed in ", /* @__PURE__ */ React.createElement("code", { className: "text-amber-300 bg-neutral-900 px-1 rounded" }, "SUPER_ADMINS"), " (in ", /* @__PURE__ */ React.createElement("code", { className: "text-neutral-300 bg-neutral-900 px-1 rounded" }, "index.html"), ") are always admin, cannot be demoted, and are the only users who can access the Procedure module."), /* @__PURE__ */ React.createElement("li", null, "Role changes take effect the next time the user signs in or refreshes the page.")), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mt-4 mb-2" }, "Firestore security rules"), /* @__PURE__ */ React.createElement("p", null, "Publish the repository’s ", /* @__PURE__ */ React.createElement("code", null, "firestore.rules"), " so only admins can assign roles or change the shared Google setup.")));
 }
 const MODULE_MORE_CHEVRON = /* @__PURE__ */ React.createElement("svg", { width: "10", height: "10", viewBox: "0 0 10 10", fill: "none", "aria-hidden": "true" }, /* @__PURE__ */ React.createElement("path", { d: "M2 4l3 3 3-3", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round" }));
 function ModuleSwitcher({ modules, current, onSelect }) {
@@ -13832,6 +13982,9 @@ function App() {
     role: "semi_admin",
     message: window.__fb ? null : "Firebase scripts did not load, so cloud sync is unavailable. Local browser saving still works."
   });
+  const canEditSipFcs = !window.__fb || sync.role === "admin" && !!sync.uid && window.__fb.auth.currentUser?.uid === sync.uid;
+  const [blankSipCreation, setBlankSipCreation] = useState(null);
+  const blankSipRequestRef = useRef(null);
   const [dialog, setDialog] = useState(null);
   const [googleConn, setGoogleConn] = useState(() => ({
     connected: false,
@@ -14196,6 +14349,8 @@ function App() {
     const { auth } = window.__fb;
     const { onAuthStateChanged, signOut } = window.__fbm;
     const unsub = onAuthStateChanged(auth, async (user) => {
+      blankSipRequestRef.current = null;
+      setBlankSipCreation(null);
       if (!user) {
         hydratedRef.current = false;
         setSync({ status: "signed-out", uid: null, email: null, role: "semi_admin", message: null });
@@ -14212,6 +14367,25 @@ function App() {
     });
     return () => unsub();
   }, [hydrateUserState]);
+  const [sipFcsGoogle, setSipFcsGoogle] = useState(null);
+  useEffect(() => {
+    const uid = sync.uid;
+    if (!uid || !window.__fb?.db || !window.__fbm) return;
+    const { doc, getDoc } = window.__fbm;
+    let active = true;
+    setSipFcsGoogle({ uid, loading: true, clientId: "" });
+    getDoc(doc(window.__fb.db, ...SIP_FCS_GOOGLE_SETTINGS)).then((snap) => {
+      if (active) setSipFcsGoogle({ uid, loading: false, clientId: String(snap.data()?.clientId || "").trim() });
+    }).catch((error) => {
+      console.warn("Could not load shared SIP/FCS Google settings", error);
+      if (active) setSipFcsGoogle({ uid, loading: false, clientId: "" });
+    });
+    return () => {
+      active = false;
+    };
+  }, [sync.uid]);
+  const sharedSipFcsGoogle = sipFcsGoogle?.uid === sync.uid ? sipFcsGoogle : { loading: !!sync.uid, clientId: "" };
+  const blankSipOAuthClientId = sharedSipFcsGoogle.clientId || GOOGLE_OAUTH_CLIENT_ID || (stateOwnerUid(state) === sync.uid ? state.googleSheets?.clientId.trim() : "") || "";
   useEffect(() => {
     if (!window.__fb || !window.__fbm || !hydratedRef.current || !sync.uid) return;
     if (!userEditRef.current) return;
@@ -14337,6 +14511,25 @@ function App() {
     googleSheetsSync.disconnect();
     setGoogleConn((c) => ({ ...c, connected: false, email: "", busyModule: null, error: null }));
   }, []);
+  const createBlankSipReport = async (year, month) => {
+    const { auth } = window.__fb || {};
+    const uid = sync.uid;
+    if (!uid || auth?.currentUser?.uid !== uid || sync.role !== "semi_admin" || sync.status === "loading" || !blankSipOAuthClientId || blankSipRequestRef.current?.uid === uid) return;
+    const request = { uid };
+    blankSipRequestRef.current = request;
+    const stillSignedIn = () => auth.currentUser?.uid === uid && blankSipRequestRef.current === request;
+    setBlankSipCreation({ uid, busy: true });
+    try {
+      const result = await googleSheetsSync.createBlankSipFcsSheet(year, month, blankSipOAuthClientId, stillSignedIn);
+      if (result && stillSignedIn()) setBlankSipCreation({ uid, busy: false, result });
+    } catch (error) {
+      if (stillSignedIn()) {
+        setBlankSipCreation({ uid, busy: false, error: error?.message || "Could not create the Google Sheet." });
+      }
+    } finally {
+      if (blankSipRequestRef.current === request) blankSipRequestRef.current = null;
+    }
+  };
   const googleDestinationName = useCallback(async (fileId) => {
     if (!fileId) return "no destination set";
     const cached = googleSheetsSync.spreadsheetTitle(fileId);
@@ -14345,6 +14538,7 @@ function App() {
     return fetched || `file ${String(fileId).slice(0, 8)}…`;
   }, []);
   const syncModuleToSheets = useCallback(async (moduleId, { interactive = false, onlyTabTitle = "", onlyTabTitles = [], replaceExisting = false, fastValues = false, createFresh = false } = {}) => {
+    if (moduleId === "sip_fcs" && !canEditSipFcs) return;
     const conf = GOOGLE_SYNC_MODULES[moduleId];
     if (!conf) return;
     if (!googleSheetsSync.isConfigured()) {
@@ -14568,7 +14762,7 @@ ${tabLine}
       setToast({ type: "err", msg: "Google Sheets sync failed: " + (e.message || e) + permissionHint });
       throw e;
     }
-  }, []);
+  }, [canEditSipFcs]);
   const showToast = useCallback((type, msg) => {
     setToast({ type, msg });
   }, []);
@@ -14576,7 +14770,7 @@ ${tabLine}
   const lastBackupAtRef = useRef(0);
   const lastSnapRef = useRef({ at: 0, counts: "" });
   const runDriveBackup = useCallback(async ({ manual = false } = {}) => {
-    if (backupBusyRef.current) return;
+    if (backupBusyRef.current || !canEditSipFcs) return;
     if (!googleSheetsSync.isConfigured()) {
       if (manual) showToast("err", "Set the Google OAuth Client ID first (in the Google Sheets sync panel).");
       return;
@@ -14646,7 +14840,7 @@ ${tabLine}
     } finally {
       backupBusyRef.current = false;
     }
-  }, [showToast]);
+  }, [canEditSipFcs, showToast]);
   const chooseBackupFolder = useCallback(async () => {
     try {
       const picked = await googleSheetsSync.pickFolder();
@@ -14663,6 +14857,7 @@ ${tabLine}
     }
   }, [showToast]);
   const installPasteSum = useCallback(async () => {
+    if (!canEditSipFcs) return;
     const st = stateRef.current || DEFAULT_STATE;
     const fileId = st.googleSheets?.targetSheetIds?.sip_fcs || st.googleSheets?.sheetIds?.sip_fcs || "";
     if (!fileId) {
@@ -14703,7 +14898,7 @@ ${tabLine}
       }));
       showToast("err", "Paste-to-sum failed: " + detail);
     }
-  }, [showToast]);
+  }, [canEditSipFcs, showToast]);
   const clearBackupFolder = useCallback(() => {
     setState((s) => ({ ...s, googleSheets: { ...s.googleSheets || {}, backupDestId: "", backupDestName: "" } }));
     showToast("ok", "Backups will go to Generator Backups in your own Drive.");
@@ -14733,7 +14928,7 @@ ${tabLine}
     }
   }, [showToast]);
   useEffect(() => {
-    if (!hydratedRef.current) return;
+    if (!hydratedRef.current || !canEditSipFcs) return;
     if (state.backup?.enabled === false) return;
     if (!googleSheetsSync.isConfigured()) return;
     const now = /* @__PURE__ */ new Date();
@@ -14756,8 +14951,9 @@ ${tabLine}
       cancelled = true;
       clearTimeout(t);
     };
-  }, [googleConn.connected, state.backup?.lastWeekKey, state.backup?.enabled, runDriveBackup]);
+  }, [canEditSipFcs, googleConn.connected, state.backup?.lastWeekKey, state.backup?.enabled, runDriveBackup]);
   const onGenerate = async () => {
+    if (state.module === "sip_fcs" && !canEditSipFcs) return;
     setBusy(true);
     try {
       if (state.module === "editor") {
@@ -15009,7 +15205,15 @@ ${tabLine}
     ), /* @__PURE__ */ React.createElement("main", { className: "flex-1 min-w-0 flex flex-col" }, /* @__PURE__ */ React.createElement("header", { className: "app-topbar border-b border-neutral-900 px-4 sm:px-6 lg:px-8 py-4 sm:py-5 flex flex-wrap items-start justify-between gap-4 sticky top-0 bg-[#1c1c1f]/95 backdrop-blur z-20" }, /* @__PURE__ */ React.createElement("div", { className: "app-title-block min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-amber-400 mb-1" }, "Super admin module"), /* @__PURE__ */ React.createElement("h2", { className: "truncate text-[22px] font-bold tracking-tight" }, "Procedure · ", procedure.title || "Untitled Procedure")), /* @__PURE__ */ React.createElement("div", { className: "app-pill-row hidden xl:flex items-center gap-2" }, /* @__PURE__ */ React.createElement(Pill, null, procedureStepCount(procedure), " step", procedureStepCount(procedure) === 1 ? "" : "s"), procedureInfoCount(procedure) > 0 && /* @__PURE__ */ React.createElement(Pill, { tone: "muted" }, procedureInfoCount(procedure), " additional"), /* @__PURE__ */ React.createElement(Pill, { tone: procedure.steps.some((step) => step.image) ? "accent" : "muted" }, procedure.steps.filter((step) => step.image).length, " screenshots"), /* @__PURE__ */ React.createElement(Pill, null, "v", procedure.version || "—")), /* @__PURE__ */ React.createElement("div", { className: "app-header-controls flex flex-wrap items-center gap-2 sm:gap-3" }, ModuleSwitch)), /* @__PURE__ */ React.createElement("div", { className: "p-4 sm:p-6 lg:p-8 w-full max-w-[1800px]" }, /* @__PURE__ */ React.createElement("div", { className: "grid gap-6 xl:grid-cols-[minmax(520px,1fr)_minmax(440px,0.9fr)]" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement(ProcedureEditor, { proc: procedure, onChange: setProcedure, onImageError: (message) => showToast("err", message) })), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 xl:sticky xl:top-[88px] xl:self-start xl:max-h-[calc(100vh-110px)] xl:overflow-y-auto" }, /* @__PURE__ */ React.createElement(SectionLabel, { hint: "Updates live as you edit" }, "Document preview"), /* @__PURE__ */ React.createElement(ProcedurePreview, { proc: procedure })))), /* @__PURE__ */ React.createElement("footer", { className: "mt-auto border-t border-neutral-900 px-8 py-4 flex items-center justify-between text-[11px] text-neutral-600" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, "Procedure · ", procedureFileStem(procedure)), /* @__PURE__ */ React.createElement("span", null, procedureStepCount(procedure), " step", procedureStepCount(procedure) === 1 ? "" : "s", " · ", procedureInfoCount(procedure), " additional · ", procedure.steps.filter((step) => step.image).length, " screenshots"))), /* @__PURE__ */ React.createElement(Toast, { toast, onClose: () => setToast(null) }), window.__fb && !sync.uid && sync.status !== "connecting" && /* @__PURE__ */ React.createElement(AuthModal, null), /* @__PURE__ */ React.createElement(Dialog, { dialog, onResolve: resolveDialog }));
   }
   if (isUsers) {
-    return /* @__PURE__ */ React.createElement("div", { className: "flex min-h-screen text-neutral-100" }, /* @__PURE__ */ React.createElement(Sidebar, { state, setState, onGenerate, busy, sync, onRetrySync: retrySync, gsheets: googleSyncProps }), /* @__PURE__ */ React.createElement("main", { className: "flex-1 min-w-0 flex flex-col" }, /* @__PURE__ */ React.createElement("header", { className: "app-topbar border-b border-neutral-900 px-4 sm:px-6 lg:px-8 py-4 sm:py-5 flex flex-wrap items-start justify-between gap-4 sticky top-0 bg-[#1c1c1f]/95 backdrop-blur z-10" }, /* @__PURE__ */ React.createElement("div", { className: "app-title-block min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-1" }, "Module"), /* @__PURE__ */ React.createElement("h2", { className: "truncate text-[22px] font-bold tracking-tight" }, "Users")), /* @__PURE__ */ React.createElement("div", { className: "app-header-controls flex flex-wrap items-center gap-2 sm:gap-3" }, ModuleSwitch)), /* @__PURE__ */ React.createElement("div", { className: "p-8 max-w-5xl w-full" }, /* @__PURE__ */ React.createElement("div", { className: "anim-fade-in" }, /* @__PURE__ */ React.createElement(UsersAdminPanel, { sync }))), /* @__PURE__ */ React.createElement("footer", { className: "mt-auto border-t border-neutral-900 px-8 py-4 flex items-center justify-between text-[11px] text-neutral-600" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, "collection · userProfiles"), /* @__PURE__ */ React.createElement("span", null, "Signed in as ", sync.email || "—", " (", ROLE_LABELS[role] || role, ")"))), /* @__PURE__ */ React.createElement(Toast, { toast, onClose: () => setToast(null) }), window.__fb && !sync.uid && sync.status !== "connecting" && /* @__PURE__ */ React.createElement(AuthModal, null), /* @__PURE__ */ React.createElement(Dialog, { dialog, onResolve: resolveDialog }));
+    return /* @__PURE__ */ React.createElement("div", { className: "flex min-h-screen text-neutral-100" }, /* @__PURE__ */ React.createElement(Sidebar, { state, setState, onGenerate, busy, sync, onRetrySync: retrySync, gsheets: googleSyncProps }), /* @__PURE__ */ React.createElement("main", { className: "flex-1 min-w-0 flex flex-col" }, /* @__PURE__ */ React.createElement("header", { className: "app-topbar border-b border-neutral-900 px-4 sm:px-6 lg:px-8 py-4 sm:py-5 flex flex-wrap items-start justify-between gap-4 sticky top-0 bg-[#1c1c1f]/95 backdrop-blur z-10" }, /* @__PURE__ */ React.createElement("div", { className: "app-title-block min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-1" }, "Module"), /* @__PURE__ */ React.createElement("h2", { className: "truncate text-[22px] font-bold tracking-tight" }, "Users")), /* @__PURE__ */ React.createElement("div", { className: "app-header-controls flex flex-wrap items-center gap-2 sm:gap-3" }, ModuleSwitch)), /* @__PURE__ */ React.createElement("div", { className: "p-8 max-w-5xl w-full" }, /* @__PURE__ */ React.createElement("div", { className: "anim-fade-in" }, /* @__PURE__ */ React.createElement(
+      UsersAdminPanel,
+      {
+        sync,
+        sipFcsGoogle: sharedSipFcsGoogle,
+        savedGoogleClientId: googleClientId || GOOGLE_OAUTH_CLIENT_ID,
+        onSipFcsGoogleSaved: (clientId) => setSipFcsGoogle({ uid: sync.uid, loading: false, clientId })
+      }
+    ))), /* @__PURE__ */ React.createElement("footer", { className: "mt-auto border-t border-neutral-900 px-8 py-4 flex items-center justify-between text-[11px] text-neutral-600" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, "collection · userProfiles"), /* @__PURE__ */ React.createElement("span", null, "Signed in as ", sync.email || "—", " (", ROLE_LABELS[role] || role, ")"))), /* @__PURE__ */ React.createElement(Toast, { toast, onClose: () => setToast(null) }), window.__fb && !sync.uid && sync.status !== "connecting" && /* @__PURE__ */ React.createElement(AuthModal, null), /* @__PURE__ */ React.createElement(Dialog, { dialog, onResolve: resolveDialog }));
   }
   if (isEditor) {
     const editorGrid = editorNormalizeGrid(editor.cells);
@@ -15119,6 +15323,22 @@ e.g. Sender ID approval ticket, vendor name, request date.`
     const enabledSections = RCA_SECTION_DEFS.filter((def) => rca.sections[def.key]?.show !== false).length;
     const signatories = rcaResolveSignatories(state, rca.signatoryIds);
     return /* @__PURE__ */ React.createElement("div", { className: "flex min-h-screen text-neutral-100" }, /* @__PURE__ */ React.createElement(RcaSidebar, { state, setState, onGenerateDocx: onGenerate, busy, sync, onRetrySync: retrySync }), /* @__PURE__ */ React.createElement("main", { className: "flex-1 min-w-0 flex flex-col" }, /* @__PURE__ */ React.createElement("header", { className: "app-topbar border-b border-neutral-900 px-4 sm:px-6 lg:px-8 py-4 sm:py-5 flex flex-wrap items-start justify-between gap-4 sticky top-0 bg-[#1c1c1f]/95 backdrop-blur z-10" }, /* @__PURE__ */ React.createElement("div", { className: "app-title-block" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-1" }, "Module"), /* @__PURE__ */ React.createElement("h2", { className: "text-[22px] font-bold tracking-tight" }, "RCA · ", rca.customerCid || "New Incident Report")), /* @__PURE__ */ React.createElement("div", { className: "app-pill-row hidden xl:flex items-center gap-2" }, /* @__PURE__ */ React.createElement(Pill, null, enabledSections, " sections"), /* @__PURE__ */ React.createElement(Pill, { tone: signatories.length ? "accent" : "muted" }, signatories.length, " signers"), /* @__PURE__ */ React.createElement(Pill, null, rca.font, " · ", rca.fontSize, "pt")), /* @__PURE__ */ React.createElement("div", { className: "app-header-controls flex flex-wrap items-center gap-2 sm:gap-3" }, ModuleSwitch)), /* @__PURE__ */ React.createElement("div", { className: "p-4 sm:p-6 lg:p-8 w-full max-w-[1700px]" }, /* @__PURE__ */ React.createElement("div", { className: "anim-fade-in grid gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(420px,560px)]" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(RcaForm, { state, setState, sync })), /* @__PURE__ */ React.createElement("div", { className: "xl:sticky xl:top-[88px] xl:self-start xl:max-h-[calc(100vh-110px)] xl:overflow-y-auto" }, /* @__PURE__ */ React.createElement(SectionLabel, { hint: "Updates live as you edit" }, "Preview"), /* @__PURE__ */ React.createElement(RcaPreview, { state })))), /* @__PURE__ */ React.createElement("footer", { className: "mt-auto border-t border-neutral-900 px-8 py-4 flex items-center justify-between text-[11px] text-neutral-600" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, "RCA · ", rcaFileNameStem(rca)), /* @__PURE__ */ React.createElement("span", null, enabledSections, " sections · ", signatories.length, " signers"))), /* @__PURE__ */ React.createElement(Toast, { toast, onClose: () => setToast(null) }), window.__fb && !sync.uid && sync.status !== "connecting" && /* @__PURE__ */ React.createElement(AuthModal, null), /* @__PURE__ */ React.createElement(Dialog, { dialog, onResolve: resolveDialog }));
+  }
+  if (!canEditSipFcs) {
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(
+      BlankSipFcsWorkspace,
+      {
+        key: sync.uid,
+        moduleSwitch: ModuleSwitch,
+        sync,
+        theme: state.theme || "dark",
+        onToggleTheme: () => setState((s) => ({ ...s, theme: s.theme === "light" ? "dark" : "light" })),
+        googleConfigured: !!sync.uid && !!blankSipOAuthClientId && sync.status !== "loading",
+        googleLoading: sync.status === "loading" || !blankSipOAuthClientId && sharedSipFcsGoogle.loading,
+        creation: blankSipCreation?.uid === sync.uid ? blankSipCreation : {},
+        onCreate: createBlankSipReport
+      }
+    ), /* @__PURE__ */ React.createElement(Toast, { toast, onClose: () => setToast(null) }), window.__fb && !sync.uid && sync.status !== "connecting" && /* @__PURE__ */ React.createElement(AuthModal, null), /* @__PURE__ */ React.createElement(Dialog, { dialog, onResolve: resolveDialog }));
   }
   return /* @__PURE__ */ React.createElement("div", { className: "flex min-h-screen text-neutral-100" }, /* @__PURE__ */ React.createElement(Sidebar, { state, setState, onGenerate, busy, sync, onRetrySync: retrySync, gsheets: googleSyncProps }), /* @__PURE__ */ React.createElement(UploadedSidebar, { state, setState }), /* @__PURE__ */ React.createElement("main", { className: "flex-1 min-w-0 flex flex-col" }, /* @__PURE__ */ React.createElement("header", { className: "app-topbar border-b border-neutral-900 px-4 sm:px-6 lg:px-8 py-4 sm:py-5 flex flex-wrap items-start justify-between gap-4 sticky top-0 bg-[#1c1c1f]/95 backdrop-blur z-10" }, /* @__PURE__ */ React.createElement("div", { className: "app-title-block" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-1" }, "Report"), /* @__PURE__ */ React.createElement("h2", { className: "text-[22px] font-bold tracking-tight" }, MONTHS[state.month], " ", state.year)), /* @__PURE__ */ React.createElement("div", { className: "app-pill-row hidden xl:flex items-center gap-2" }, /* @__PURE__ */ React.createElement(Pill, null, activeCount, " sheets"), /* @__PURE__ */ React.createElement(Pill, null, days, " days"), /* @__PURE__ */ React.createElement(Pill, { tone: activeRules > 0 ? "accent" : "default" }, activeRules, " rules")), /* @__PURE__ */ React.createElement("div", { className: "app-header-controls flex flex-wrap items-center gap-2 sm:gap-3" }, ModuleSwitch, /* @__PURE__ */ React.createElement("nav", { className: "app-tab-nav flex flex-wrap items-center gap-0.5 border border-neutral-900 rounded-md p-0.5 bg-[#1a1a1d]", "aria-label": "SIP and FCS views" }, TABS.map((t) => /* @__PURE__ */ React.createElement(
     "button",
