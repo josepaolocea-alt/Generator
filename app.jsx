@@ -14124,6 +14124,69 @@ https://bit.ly/4vrcu64`;
       return (ROLE_MODULES[role] || ROLE_MODULES.semi_admin).includes(moduleId);
     }
 
+    function isFirestorePermissionDenied(error) {
+      return /(^|\/)permission-denied$/.test(error?.code || '');
+    }
+
+    async function recoverBootstrapAdminAccess(auth, uid, action, sendVerification) {
+      const user = auth?.currentUser;
+      if (!user || user.uid !== uid || !isSuperAdminEmail(user.email)) return null;
+      const stillSignedIn = () => auth.currentUser?.uid === uid && isSuperAdminEmail(auth.currentUser.email);
+      await user.reload();
+      if (!stillSignedIn()) return null;
+      if (user.emailVerified) {
+        await user.getIdToken(true);
+        return stillSignedIn() ? 'verified' : null;
+      }
+      if (action === 'check') return 'unverified';
+      await sendVerification(user);
+      return stillSignedIn() ? 'sent' : null;
+    }
+
+    function BootstrapAdminRecovery({ sync, onRetry }) {
+      const [busy, setBusy] = useState('');
+      const [notice, setNotice] = useState(null);
+      const recover = async (action) => {
+        if (busy || !window.__fbm) return;
+        setBusy(action);
+        setNotice(null);
+        try {
+          const result = await recoverBootstrapAdminAccess(
+            window.__fb?.auth, sync.uid, action, window.__fbm.sendEmailVerification,
+          );
+          if (result === 'sent') {
+            setNotice({ text: 'Verification email sent. Open the link, then click Check verification here.' });
+          } else if (result === 'unverified') {
+            setNotice({ text: 'This email is still unverified. Open the Firebase verification link, then check again.' });
+          } else if (result === 'verified') {
+            const allowed = await onRetry();
+            setNotice({ error: !allowed, text: allowed
+              ? 'Admin access restored. You can now save the shared Client ID.'
+              : 'The email is verified, but Firestore still denies access. Check that the latest rules are published in the Firebase project used by this app.' });
+          }
+        } catch (error) {
+          setNotice({ error: true, text: syncErrorMessage(error, 'Could not verify admin access') });
+        } finally {
+          setBusy('');
+        }
+      };
+
+      return (
+        <div className="mt-3 space-y-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-neutral-300">
+          <p>Firebase requires a verified email for the built-in Super admin account unless it already has an Admin role in Firestore.</p>
+          <div className="flex flex-wrap gap-2">
+            <Btn variant="ghost" size="sm" disabled={!!busy} onClick={() => recover('send')}>
+              {busy === 'send' ? 'Sending…' : 'Send verification email'}
+            </Btn>
+            <Btn variant="ghost" size="sm" disabled={!!busy} onClick={() => recover('check')}>
+              {busy === 'check' ? 'Checking…' : 'Check verification'}
+            </Btn>
+          </div>
+          {notice && <p role={notice.error ? 'alert' : 'status'} className={notice.error ? 'text-red-300' : 'text-neutral-200'}>{notice.text}</p>}
+        </div>
+      );
+    }
+
     function SipFcsGoogleSettings({ clientId, suggestedClientId, loading, onSaved }) {
       const [draft, setDraft] = useState(null);
       const [saving, setSaving] = useState(false);
@@ -14141,7 +14204,9 @@ https://bit.ly/4vrcu64`;
           onSaved(value.trim());
           setMessage({ text: 'Saved. Semi-admins can create blank reports with this OAuth client.' });
         } catch (error) {
-          setMessage({ error: true, text: syncErrorMessage(error, 'Could not save the shared Google client ID') });
+          setMessage({ error: true, text: isFirestorePermissionDenied(error)
+            ? 'Firestore denied this save. Check admin access above. If the user list loads, confirm the published rules include settings/sipFcsGoogle.'
+            : syncErrorMessage(error, 'Could not save the shared Google client ID') });
         } finally {
           setSaving(false);
         }
@@ -14170,11 +14235,13 @@ https://bit.ly/4vrcu64`;
       const [rows, setRows] = useState([]);
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState(null);
+      const [listDenied, setListDenied] = useState(false);
+      const [hasLoaded, setHasLoaded] = useState(false);
       const [savingUid, setSavingUid] = useState(null);
       const [filter, setFilter] = useState('');
 
       const load = useCallback(async () => {
-        if (!window.__fb || !window.__fbm) { setError('Firebase is not available.'); setLoading(false); return; }
+        if (!window.__fb || !window.__fbm) { setError('Firebase is not available.'); setLoading(false); return false; }
         setLoading(true); setError(null);
         try {
           const { collection, getDocs } = window.__fbm;
@@ -14191,9 +14258,15 @@ https://bit.ly/4vrcu64`;
           });
           list.sort((a, b) => (a.email || '').localeCompare(b.email || ''));
           setRows(list);
+          setListDenied(false);
+          setHasLoaded(true);
+          return true;
         } catch (e) {
           console.warn('userProfiles list failed', e);
           setError(syncErrorMessage(e, 'Could not load users'));
+          setListDenied(isFirestorePermissionDenied(e));
+          setHasLoaded(false);
+          return false;
         } finally {
           setLoading(false);
         }
@@ -14229,7 +14302,7 @@ https://bit.ly/4vrcu64`;
       return (
         <div className="space-y-6">
           <div>
-            <SectionLabel hint={`${rows.length} signed-up users`}>User access</SectionLabel>
+            <SectionLabel hint={hasLoaded ? `${rows.length} signed-up users` : ''}>User access</SectionLabel>
             <div className="flex flex-wrap items-center gap-2 mb-3">
               <ClearableInput placeholder="Filter by email or UID…" value={filter} onChange={e => setFilter(e.target.value)} onClear={() => setFilter('')} className="w-full max-w-xs" />
               <Btn variant="ghost" size="sm" onClick={load} disabled={loading}>{loading ? 'Loading…' : 'Refresh'}</Btn>
@@ -14240,6 +14313,7 @@ https://bit.ly/4vrcu64`;
                 {error}
               </div>
             )}
+            {listDenied && isSuperAdminEmail(sync.email) && <BootstrapAdminRecovery sync={sync} onRetry={load} />}
 
             <div className="rounded-lg border border-neutral-800 overflow-hidden">
               <table className="w-full text-sm">
@@ -14255,15 +14329,14 @@ https://bit.ly/4vrcu64`;
                   {loading && (
                     <tr><td colSpan={4} className="px-4 py-6 text-center text-neutral-500 text-xs">Loading users…</td></tr>
                   )}
-                  {!loading && visible.length === 0 && (
+                  {!loading && hasLoaded && visible.length === 0 && (
                     <tr><td colSpan={4} className="px-4 py-6 text-center text-neutral-500 text-xs">
                       {rows.length === 0 ? 'No user profiles yet. Users appear here after they sign in for the first time.' : 'No users match this filter.'}
                     </td></tr>
                   )}
-                  {!loading && visible.map((r) => {
+                  {!loading && hasLoaded && visible.map((r) => {
                     const isSelf = r.uid === sync.uid;
                     const isSuper = isSuperAdminEmail(r.email);
-                    const effective = effectiveRole(r.email, r.dbRole);
                     const selectValue = r.dbRole === 'admin' ? 'admin' : 'semi_admin';
                     return (
                       <tr key={r.uid} className="border-t border-neutral-900">
