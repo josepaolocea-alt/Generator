@@ -2458,7 +2458,20 @@
 const { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } = React;
 const HOURS_24 = ["12AM", "1AM", "2AM", "3AM", "4AM", "5AM", "6AM", "7AM", "8AM", "9AM", "10AM", "11AM", "12PM", "1PM", "2PM", "3PM", "4PM", "5PM", "6PM", "7PM", "8PM", "9PM", "10PM", "11PM"];
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const LAYOUT_LABELS = { hourly: "Hourly Block", twohour: "2 Hour Report", flat: "Flat Table", alarm: "Alarm Log" };
+const LAYOUT_LABELS = { hourly: "Hourly Block", twohour: "2 Hour Report", flat: "Flat Table", alarm: "Alarm Log", ip_monitoring: "IP Monitoring" };
+const IP_MONITORING_SITES = [
+  { name: "SORRENTO", addresses: ["120.28.180.165", "139.135.147.162"] },
+  { name: "TECHGLOBAL (TG)", addresses: ["222.127.104.254"] },
+  { name: "ROB EQUITABLE (RET)", addresses: ["180.232.79.114"] }
+];
+const IP_MONITORING_HEADERS = ["DATE", "SITE", "IP ADDRESS", ...HOURS_24];
+const IP_MONITORING_DATE_FORMAT = "mmm d, yyyy";
+function ipMonitoringSites(sheet) {
+  return IP_MONITORING_SITES.map((site, index) => ({
+    name: String(sheet.ipSites?.[index]?.name ?? site.name),
+    addresses: site.addresses.map((address, addressIndex) => String(sheet.ipSites?.[index]?.addresses?.[addressIndex] ?? address))
+  }));
+}
 const REPORT_INTERVAL_OPTIONS = [
   { minutes: 120, label: "Every 2 hours", shortLabel: "2 hours" },
   { minutes: 60, label: "Hourly", shortLabel: "1 hour" },
@@ -2717,6 +2730,15 @@ function inferHourlyRowSeparator(ws, headerRow, metricCount) {
   const metricCell = cellText(ws.getRow(afterFirstBlock).getCell(2));
   return !(firstCell || metricCell);
 }
+function readIpMonitoringSites(ws, headerRow) {
+  if (cellText(ws.getCell(headerRow, 1)).toUpperCase() !== "DATE" || !HOURS_24.every((hour, index) => parseReportTime(cellText(ws.getCell(headerRow, 4 + index))) === index * 60) || cellText(ws.getCell(headerRow + 3, 3)).toUpperCase() !== "TOTAL") return null;
+  const first = headerRow + 1;
+  const sites = [[first, first + 1], [first + 3], [first + 4]].map((rows) => ({
+    name: cellText(ws.getCell(rows[0], 2)),
+    addresses: rows.map((row) => cellText(ws.getCell(row, 3)))
+  }));
+  return sites.every((site) => site.name && site.addresses.every(Boolean)) ? sites : null;
+}
 async function parseXlsxToSheets(file) {
   const buf = await file.arrayBuffer();
   const wb = new ExcelJS.Workbook();
@@ -2749,6 +2771,11 @@ async function parseXlsxToSheets(file) {
     const hdr = detectHeaderRow(ws);
     if (!hdr) return;
     if (hdr.kind === "hourly") {
+      const ipSites = readIpMonitoringSites(ws, hdr.row);
+      if (ipSites) {
+        sheets.push({ id: newId(), name: ws.name, layout: "ip_monitoring", active: true, ipSites, note: "" });
+        return;
+      }
       const hourIndices = hdr.labels.filter((v) => HOUR_LABEL_RE.test(v)).map((v) => HOURS_24.indexOf(v.toUpperCase().replace(/\s+/g, ""))).filter((i) => i >= 0).sort((a, b) => a - b);
       const hourStart = hourIndices[0] ?? 0;
       const hourEnd = (hourIndices[hourIndices.length - 1] ?? 23) + 1;
@@ -3385,7 +3412,8 @@ function collectGoogleSheetsValuePayloads(wb) {
     for (let rowNumber = 1; rowNumber <= (ws.rowCount || 0); rowNumber++) {
       const values = [];
       for (let colNumber = 1; colNumber <= (ws.columnCount || 0); colNumber++) {
-        values.push(googleSheetsCellValue(ws.getCell(rowNumber, colNumber)));
+        const cell = ws.getCell(rowNumber, colNumber);
+        values.push(cell.isMerged && cell.master !== cell ? null : googleSheetsCellValue(cell));
       }
       while (values.length && values[values.length - 1] == null) values.pop();
       rows.push(values);
@@ -3417,10 +3445,11 @@ async function buildSipFcsBlob(state, options = {}) {
     idx.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
     idx.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF111827" } };
     activeSheets.forEach((s) => {
+      const items = s.layout === "ip_monitoring" ? ipMonitoringSites(s).flatMap((site) => site.addresses).join(", ") : visibleLabels(s.layout === "hourly" || s.layout === "twohour" ? s.metrics : s.columns).join(", ");
       idx.addRow({
         sheet: s.name,
         layout: LAYOUT_LABELS[s.layout],
-        items: visibleLabels(s.layout === "hourly" || s.layout === "twohour" ? s.metrics : s.columns).join(", ")
+        items
       });
     });
     idx.addRow({});
@@ -3434,6 +3463,7 @@ async function buildSipFcsBlob(state, options = {}) {
     ws.properties.defaultRowHeight = 18;
     if (s.layout === "hourly") buildHourlySheet(ws, s, year, month, rules);
     else if (s.layout === "twohour") buildTwoHourReportSheet(ws, s, year, month, rules);
+    else if (s.layout === "ip_monitoring") buildIpMonitoringSheet(ws, s, year, month, rules);
     else if (s.layout === "flat") buildFlatSheet(ws, s, year, month, rules);
     else if (s.layout === "alarm") buildAlarmSheet(ws, s, rules);
   }
@@ -3466,7 +3496,8 @@ const SIP_LAYOUT_RULE_SCOPES = [
   { value: "__layout_hourly_separator__", label: "Global rules for all Hourly Block with row separator", layout: "hourly", rowSeparator: true },
   { value: "__layout_hourly_no_separator__", label: "Global rules for all Hourly Block with no row separator", layout: "hourly", rowSeparator: false },
   { value: "__layout_twohour__", label: "Global rules for all 2 Hour Report", layout: "twohour" },
-  { value: "__layout_flat__", label: "Global rules for all Flat Table", layout: "flat" }
+  { value: "__layout_flat__", label: "Global rules for all Flat Table", layout: "flat" },
+  { value: "__layout_ip_monitoring__", label: "Global rules for all IP Monitoring", layout: "ip_monitoring" }
 ];
 function sipLayoutScopeMatches(layoutScope, sheet) {
   if (!layoutScope || !sheet || sheet.layout !== layoutScope.layout) return false;
@@ -3497,12 +3528,12 @@ function sipRuleStyle(rule, fallbackColor = "FF166534") {
     font: { bold: !!rule.bold, color: { argb: rule.fontColor || "FFFFFFFF" } }
   };
 }
-function applyTabularSheetRules(ws, sheet, allRules, dataStartRow, dataEndRow, totalCols) {
-  if (dataEndRow < dataStartRow || totalCols < 1) return;
+function applyTabularSheetRules(ws, sheet, allRules, dataStartRow, dataEndRow, lastColumn, firstColumn = 1) {
+  if (dataEndRow < dataStartRow || lastColumn < firstColumn) return;
   const rules = rulesForSheet(allRules, sheet);
   if (!rules.length) return;
-  const firstCol = colLetter(1);
-  const lastCol = colLetter(totalCols);
+  const firstCol = colLetter(firstColumn);
+  const lastCol = colLetter(lastColumn);
   const dataRange = `${firstCol}${dataStartRow}:${lastCol}${dataEndRow}`;
   rules.forEach((r, idx) => {
     if (!r.enabled) return;
@@ -3528,7 +3559,7 @@ function applyTabularSheetRules(ws, sheet, allRules, dataStartRow, dataEndRow, t
     } else if (r.type === "zero") {
       ws.addConditionalFormatting({
         ref: dataRange,
-        rules: [{ type: "expression", formulae: [`${firstCol}${dataStartRow}=0`], style, priority }]
+        rules: [{ type: "expression", formulae: [firstColumn === 1 ? `${firstCol}${dataStartRow}=0` : `AND(ISNUMBER(${firstCol}${dataStartRow}),${firstCol}${dataStartRow}=0)`], style, priority }]
       });
     }
   });
@@ -3813,6 +3844,86 @@ function buildTwoHourReportSheet(ws, s, year, month, allRules) {
         rules: [{ type: "expression", formulae: [`AND(${metricRow},${test})`], style, priority: 10 + index }]
       });
     });
+  }
+}
+function buildIpMonitoringSheet(ws, sheet, year, month, allRules) {
+  const sites = ipMonitoringSites(sheet);
+  const days = daysInMonth(year, month);
+  const totalCols = IP_MONITORING_HEADERS.length;
+  const firstHourCol = 4;
+  const hasNote = !!sheet.note?.trim();
+  const fill = (argb) => ({ type: "pattern", pattern: "solid", fgColor: { argb } });
+  const gridLine = { style: "thin", color: { argb: "FFBFC7D0" } };
+  const headerFill = fill("FF111827");
+  const subtotalFill = fill("FFFFFF00");
+  if (hasNote) applyNoteStyle(ws, 1, totalCols, sheet);
+  const titleRow = hasNote ? 3 : 1;
+  const title = ws.getCell(titleRow, 1);
+  title.value = "TOTAL CALLS";
+  title.font = { bold: true };
+  title.fill = fill("FFD9EAD3");
+  const header = ws.getRow(titleRow + 1);
+  header.values = IP_MONITORING_HEADERS;
+  header.height = 23;
+  header.eachCell((cell) => {
+    cell.fill = headerFill;
+    cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
+    cell.alignment = { horizontal: "center", vertical: "middle" };
+  });
+  ws.getColumn(1).width = 16;
+  ws.getColumn(2).width = Math.max(23, ...sites.map((site) => site.name.length + 2));
+  ws.getColumn(3).width = 18;
+  for (let col = firstHourCol; col <= totalCols; col++) ws.getColumn(col).width = 7;
+  ws.views = [{ state: "frozen", ySplit: header.number, ...hasNote ? {} : { xSplit: 3 }, showGridLines: false }];
+  let row = header.number + 1;
+  for (let day = 1; day <= days; day++) {
+    const dateRow = row;
+    for (const site of sites) {
+      const firstSiteRow = row;
+      for (const address of site.addresses) {
+        ws.getCell(row, 3).value = address.trim();
+        row++;
+      }
+      const lastIpRow = row - 1;
+      applyTabularSheetRules(ws, sheet, allRules, firstSiteRow, lastIpRow, totalCols, firstHourCol);
+      if (site.addresses.length > 1) {
+        ws.mergeCells(firstSiteRow, 2, row, 2);
+        ws.getCell(row, 3).value = "TOTAL";
+        for (let col = firstHourCol; col <= totalCols; col++) {
+          const letter = colLetter(col);
+          const readings = `${letter}${firstSiteRow}:${letter}${lastIpRow}`;
+          ws.getCell(row, col).value = {
+            formula: `IF(COUNT(${readings})=${site.addresses.length},SUM(${readings}),"")`,
+            result: ""
+          };
+        }
+        for (let col = 3; col <= totalCols; col++) {
+          const cell = ws.getCell(row, col);
+          cell.fill = subtotalFill;
+          cell.font = { bold: true, size: 10 };
+        }
+        row++;
+      }
+      ws.getCell(firstSiteRow, 2).value = site.name.trim();
+    }
+    ws.mergeCells(dateRow, 1, row - 1, 1);
+    const date = ws.getCell(dateRow, 1);
+    date.value = new Date(Date.UTC(year, month, day));
+    date.numFmt = IP_MONITORING_DATE_FORMAT;
+    date.font = { bold: true, size: 10 };
+    for (let r = dateRow; r < row; r++) {
+      for (let col = 1; col <= totalCols; col++) {
+        const cell = ws.getCell(r, col);
+        cell.border = { top: gridLine, bottom: gridLine, left: gridLine, right: gridLine };
+        cell.alignment = { horizontal: col < firstHourCol ? "left" : "right", vertical: "middle" };
+        if (col >= firstHourCol) cell.numFmt = "#,##0";
+      }
+    }
+    if (day < days) {
+      ws.getRow(row).height = 9;
+      for (let col = 1; col <= totalCols; col++) ws.getCell(row, col).fill = headerFill;
+      row++;
+    }
   }
 }
 function buildFlatSheet(ws, s, year, month, allRules) {
@@ -7887,7 +7998,7 @@ function UploadedSidebar({ state, setState }) {
     },
     /* @__PURE__ */ React.createElement("svg", { className: "w-4 h-4", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" }, /* @__PURE__ */ React.createElement("polyline", { points: "15 18 9 12 15 6" }))
   )), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] text-neutral-500 -mt-1" }, "Sheets parsed from an uploaded .xlsx. Add the ones you want into the main sidebar.")), /* @__PURE__ */ React.createElement("div", { className: "p-5 flex-1 overflow-y-auto min-h-0" }, imported.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-4 py-10 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-[12px] text-neutral-400" }, "No uploaded sheets yet"), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] text-neutral-600 mt-1.5 leading-relaxed" }, "Open the ", /* @__PURE__ */ React.createElement("span", { className: "text-neutral-300" }, "Config"), " tab and use ", /* @__PURE__ */ React.createElement("span", { className: "text-neutral-300" }, "Import .xlsx"), " in the Templates section.")) : /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5" }, imported.map((it) => {
-    const count = it.layout === "hourly" || it.layout === "twohour" ? `${(it.metrics || []).length} metrics` : `${(it.columns || []).length} cols`;
+    const count = it.layout === "ip_monitoring" ? "4 IPs" : it.layout === "hourly" || it.layout === "twohour" ? `${(it.metrics || []).length} metrics` : `${(it.columns || []).length} cols`;
     return /* @__PURE__ */ React.createElement(
       "div",
       {
@@ -8320,11 +8431,17 @@ function SheetEditor({ sheet, onChange, onDelete, onDuplicate, year, month }) {
         next.dateFormat = sheet.dateFormat || "d-mmm-yy";
         next.reportIntervalMinutes = reportIntervalMinutes(sheet);
       }
+    } else if (layout === "ip_monitoring") {
+      if (sheet.name === "New Sheet") next.name = LAYOUT_LABELS.ip_monitoring;
     } else {
       next.columns = sheet.columns?.length ? sheet.columns : sheet.metrics?.length ? sheet.metrics : ["Column 1"];
     }
     onChange(next);
   };
+  const ipSites = sheet.layout === "ip_monitoring" ? ipMonitoringSites(sheet) : null;
+  const updateIpSite = (index, patch) => update({
+    ipSites: ipSites.map((site, i) => i === index ? { ...site, ...patch } : site)
+  });
   return /* @__PURE__ */ React.createElement("div", { className: "space-y-10" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-6 border-b border-neutral-900 pb-7" }, /* @__PURE__ */ React.createElement("div", { className: "flex-1 min-w-0" }, /* @__PURE__ */ React.createElement(SectionLabel, null, "Sheet"), /* @__PURE__ */ React.createElement(
     "input",
     {
@@ -8332,7 +8449,7 @@ function SheetEditor({ sheet, onChange, onDelete, onDuplicate, year, month }) {
       onChange: (e) => update({ name: e.target.value }),
       className: "text-3xl font-bold tracking-tight bg-transparent border-none outline-none w-full focus:bg-neutral-900/50 rounded px-1.5 -mx-1.5 py-0.5"
     }
-  ), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mt-3 flex-wrap" }, /* @__PURE__ */ React.createElement(Pill, { tone: "accent" }, LAYOUT_LABELS[sheet.layout]), /* @__PURE__ */ React.createElement(Pill, { tone: sheet.active ? "success" : "muted" }, sheet.active ? "● Active" : "○ Inactive"), (sheet.layout === "hourly" || sheet.layout === "twohour") && /* @__PURE__ */ React.createElement(Pill, null, visibleItems(sheet.metrics).length, "/", (sheet.metrics || []).length, " metrics"), sheet.layout === "hourly" && /* @__PURE__ */ React.createElement(Pill, null, hourlyHasRowSeparator(sheet) ? "With separator" : "No separator"), sheet.layout === "twohour" && /* @__PURE__ */ React.createElement(Pill, null, reportTimeSlots(sheet).length, " slots · ", REPORT_INTERVAL_OPTIONS.find((option) => option.minutes === reportIntervalMinutes(sheet))?.shortLabel), sheet.layout === "twohour" && twoHourIncludesPrevMonthLastDay(sheet) && /* @__PURE__ */ React.createElement(Pill, null, "+ prev month last day"), sheet.layout !== "hourly" && sheet.layout !== "twohour" && /* @__PURE__ */ React.createElement(Pill, null, visibleItems(sheet.columns).length, "/", (sheet.columns || []).length, " columns"))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col gap-2 shrink-0 w-44" }, /* @__PURE__ */ React.createElement(Select, { value: sheet.layout, onChange: (e) => setLayout(e.target.value) }, /* @__PURE__ */ React.createElement("option", { value: "hourly" }, "Hourly Block"), /* @__PURE__ */ React.createElement("option", { value: "twohour" }, "2 Hour Report"), /* @__PURE__ */ React.createElement("option", { value: "flat" }, "Flat Table"), /* @__PURE__ */ React.createElement("option", { value: "alarm" }, "Alarm Log")), /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: onDuplicate, className: "flex-1" }, "Duplicate"), /* @__PURE__ */ React.createElement(Btn, { variant: "danger", size: "md", onClick: onDelete, className: "flex-1" }, "Delete")))), /* @__PURE__ */ React.createElement(CollapsibleSection, { sid: "hdr-note", title: "Header note", hint: "Shown at top of the generated sheet" }, /* @__PURE__ */ React.createElement(Textarea, { rows: 2, value: sheet.note || "", onChange: (e) => update({ note: e.target.value }), placeholder: "Optional instructional note (e.g. 'Highlight peak utilization hours in red')" }), /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 md:grid-cols-6 gap-3 items-end" }, /* @__PURE__ */ React.createElement("div", { className: "md:col-span-2" }, /* @__PURE__ */ React.createElement("label", { className: "text-[10px] uppercase tracking-wide text-neutral-500 block mb-1.5" }, "Font family"), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mt-3 flex-wrap" }, /* @__PURE__ */ React.createElement(Pill, { tone: "accent" }, LAYOUT_LABELS[sheet.layout]), /* @__PURE__ */ React.createElement(Pill, { tone: sheet.active ? "success" : "muted" }, sheet.active ? "● Active" : "○ Inactive"), (sheet.layout === "hourly" || sheet.layout === "twohour") && /* @__PURE__ */ React.createElement(Pill, null, visibleItems(sheet.metrics).length, "/", (sheet.metrics || []).length, " metrics"), sheet.layout === "hourly" && /* @__PURE__ */ React.createElement(Pill, null, hourlyHasRowSeparator(sheet) ? "With separator" : "No separator"), sheet.layout === "twohour" && /* @__PURE__ */ React.createElement(Pill, null, reportTimeSlots(sheet).length, " slots · ", REPORT_INTERVAL_OPTIONS.find((option) => option.minutes === reportIntervalMinutes(sheet))?.shortLabel), sheet.layout === "twohour" && twoHourIncludesPrevMonthLastDay(sheet) && /* @__PURE__ */ React.createElement(Pill, null, "+ prev month last day"), ipSites && /* @__PURE__ */ React.createElement(Pill, null, "4 IPs · 24 hours per day"), !ipSites && sheet.layout !== "hourly" && sheet.layout !== "twohour" && /* @__PURE__ */ React.createElement(Pill, null, visibleItems(sheet.columns).length, "/", (sheet.columns || []).length, " columns"))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col gap-2 shrink-0 w-44" }, /* @__PURE__ */ React.createElement(Select, { "aria-label": "Sheet layout", value: sheet.layout, onChange: (e) => setLayout(e.target.value) }, Object.entries(LAYOUT_LABELS).map(([id, label]) => /* @__PURE__ */ React.createElement("option", { key: id, value: id }, label))), /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: onDuplicate, className: "flex-1" }, "Duplicate"), /* @__PURE__ */ React.createElement(Btn, { variant: "danger", size: "md", onClick: onDelete, className: "flex-1" }, "Delete")))), /* @__PURE__ */ React.createElement(CollapsibleSection, { sid: "hdr-note", title: "Header note", hint: "Shown at top of the generated sheet" }, /* @__PURE__ */ React.createElement(Textarea, { rows: 2, value: sheet.note || "", onChange: (e) => update({ note: e.target.value }), placeholder: "Optional instructional note (e.g. 'Highlight peak utilization hours in red')" }), /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 md:grid-cols-6 gap-3 items-end" }, /* @__PURE__ */ React.createElement("div", { className: "md:col-span-2" }, /* @__PURE__ */ React.createElement("label", { className: "text-[10px] uppercase tracking-wide text-neutral-500 block mb-1.5" }, "Font family"), /* @__PURE__ */ React.createElement(
     Select,
     {
       value: sheet.noteFontFamily || DEFAULT_NOTE_STYLE.noteFontFamily,
@@ -8486,7 +8603,17 @@ function SheetEditor({ sheet, onChange, onDelete, onDuplicate, year, month }) {
       DATE_FORMATS.map((d) => /* @__PURE__ */ React.createElement("option", { key: d.value, value: d.value }, d.sample)),
       /* @__PURE__ */ React.createElement("option", { value: "__custom__" }, "Customâ€¦")
     )), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "text-[10px] uppercase tracking-wide text-neutral-500 block mb-1.5" }, "Format code"), /* @__PURE__ */ React.createElement(Input, { value: fmt, onChange: (e) => update({ dateFormat: e.target.value }), placeholder: "d-mmm-yy" })));
-  })()), /* @__PURE__ */ React.createElement(CollapsibleSection, { sid: "twohour-metrics", title: "Metric rows", hint: `${visibleItems(sheet.metrics).length} of ${(sheet.metrics || []).length} rows per time block` }, /* @__PURE__ */ React.createElement(ListEditor, { items: sheet.metrics || [], onChange: (v) => update({ metrics: v }), placeholder: "e.g. PLDT SIP", label: "metric", withColor: true }))) : /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(SectionLabel, { hint: sheet.layout === "alarm" ? "Click the List badge to add per-column dropdown options" : null }, "Columns"), /* @__PURE__ */ React.createElement(
+  })()), /* @__PURE__ */ React.createElement(CollapsibleSection, { sid: "twohour-metrics", title: "Metric rows", hint: `${visibleItems(sheet.metrics).length} of ${(sheet.metrics || []).length} rows per time block` }, /* @__PURE__ */ React.createElement(ListEditor, { items: sheet.metrics || [], onChange: (v) => update({ metrics: v }), placeholder: "e.g. PLDT SIP", label: "metric", withColor: true }))) : ipSites ? /* @__PURE__ */ React.createElement("section", { className: "space-y-3" }, /* @__PURE__ */ React.createElement(SectionLabel, { hint: `${MONTHS[month]} ${year} · 12AM to 11PM each day` }, "Monitored sites"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-400" }, "Enter hourly call counts in the generated workbook. The two IPs at the first site have a subtotal that appears once both readings for an hour are entered. Enter 0 for an observed zero."), ipSites.map((site, siteIndex) => /* @__PURE__ */ React.createElement(Card, { key: siteIndex, className: "p-4" }, /* @__PURE__ */ React.createElement("div", { className: "grid gap-3 sm:grid-cols-3" }, /* @__PURE__ */ React.createElement("label", { className: "block text-xs text-neutral-400" }, "Site ", siteIndex + 1, /* @__PURE__ */ React.createElement(Input, { className: "mt-1.5", value: site.name, onChange: (e) => updateIpSite(siteIndex, { name: e.target.value }) })), site.addresses.map((address, addressIndex) => /* @__PURE__ */ React.createElement("label", { key: addressIndex, className: "block text-xs text-neutral-400" }, "IP address", site.addresses.length > 1 ? ` ${addressIndex + 1}` : "", /* @__PURE__ */ React.createElement(
+    Input,
+    {
+      className: "mt-1.5 font-mono",
+      spellCheck: false,
+      value: address,
+      onChange: (e) => updateIpSite(siteIndex, {
+        addresses: site.addresses.map((value, i) => i === addressIndex ? e.target.value : value)
+      })
+    }
+  ))))))) : /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(SectionLabel, { hint: sheet.layout === "alarm" ? "Click the List badge to add per-column dropdown options" : null }, "Columns"), /* @__PURE__ */ React.createElement(
     ListEditor,
     {
       items: sheet.columns || [],
@@ -8538,7 +8665,7 @@ function FormattingRules({ rules, sheets, onChange }) {
   };
   const scopedRules = rules.map((rule, index) => ({ rule, index })).filter(({ rule }) => sipRuleScopeMatches(rule, ruleScope));
   const scopeLabel = ruleScope === "__view_all__" ? "all rules" : ruleScope === "__all__" ? "all sheets" : SIP_LAYOUT_RULE_SCOPES.find((scope) => scope.value === ruleScope)?.label || sheets.find((sheet) => sheet.id === ruleScope)?.name || "selected sheet";
-  return /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-end justify-between gap-3 rounded-md border border-neutral-900 bg-neutral-950/60 p-3" }, /* @__PURE__ */ React.createElement("div", { className: "w-full max-w-sm" }, /* @__PURE__ */ React.createElement("label", { className: "mb-1 block text-[10px] uppercase tracking-wide text-neutral-500" }, "Rule set"), /* @__PURE__ */ React.createElement(Select, { value: ruleScope, onChange: (e) => setRuleScope(e.target.value) }, /* @__PURE__ */ React.createElement("option", { value: "__view_all__" }, "All rules"), /* @__PURE__ */ React.createElement("option", { value: "__all__" }, "Global rules - all sheets"), SIP_LAYOUT_RULE_SCOPES.map((scope) => /* @__PURE__ */ React.createElement("option", { key: scope.value, value: scope.value }, scope.label)), sheets.map((sheet) => /* @__PURE__ */ React.createElement("option", { key: sheet.id, value: sheet.id }, sheet.name)))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 pb-0.5" }, /* @__PURE__ */ React.createElement(Pill, null, scopedRules.filter(({ rule }) => rule.enabled).length, " enabled"), /* @__PURE__ */ React.createElement(Pill, { tone: "muted" }, scopedRules.length, " shown"), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add() }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), /* @__PURE__ */ React.createElement("p", { className: "w-full text-[11px] text-neutral-500" }, "Rules can be global, layout-wide, row-separator-specific, or assigned to one sheet. Unchecked rules are disabled and will not be applied during generation. Max-in-row, max-in-column, weekend, separator, and metric-name rules are hourly-only; threshold, blank, and zero rules also work on flat/alarm sheets.")), rules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-12 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No formatting rules yet"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add rules to highlight peaks, flag missing data, mark weekends, etc."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add your first rule")), rules.length > 0 && scopedRules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-10 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No rules for ", scopeLabel), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add a rule here to keep this sheet's formatting separate."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), scopedRules.map(({ rule: r, index: idx }, displayIdx) => {
+  return /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-end justify-between gap-3 rounded-md border border-neutral-900 bg-neutral-950/60 p-3" }, /* @__PURE__ */ React.createElement("div", { className: "w-full max-w-sm" }, /* @__PURE__ */ React.createElement("label", { className: "mb-1 block text-[10px] uppercase tracking-wide text-neutral-500" }, "Rule set"), /* @__PURE__ */ React.createElement(Select, { value: ruleScope, onChange: (e) => setRuleScope(e.target.value) }, /* @__PURE__ */ React.createElement("option", { value: "__view_all__" }, "All rules"), /* @__PURE__ */ React.createElement("option", { value: "__all__" }, "Global rules - all sheets"), SIP_LAYOUT_RULE_SCOPES.map((scope) => /* @__PURE__ */ React.createElement("option", { key: scope.value, value: scope.value }, scope.label)), sheets.map((sheet) => /* @__PURE__ */ React.createElement("option", { key: sheet.id, value: sheet.id }, sheet.name)))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 pb-0.5" }, /* @__PURE__ */ React.createElement(Pill, null, scopedRules.filter(({ rule }) => rule.enabled).length, " enabled"), /* @__PURE__ */ React.createElement(Pill, { tone: "muted" }, scopedRules.length, " shown"), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add() }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), /* @__PURE__ */ React.createElement("p", { className: "w-full text-[11px] text-neutral-500" }, "Rules can be global, layout-wide, row-separator-specific, or assigned to one sheet. Unchecked rules are disabled and will not be applied during generation. Max-in-row, max-in-column, weekend, separator, and metric-name rules are hourly-only. Threshold, blank, and zero rules also work on Flat Table, Alarm Log, and IP Monitoring input cells.")), rules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-12 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No formatting rules yet"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add rules to highlight peaks, flag missing data, mark weekends, etc."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add your first rule")), rules.length > 0 && scopedRules.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "premium-empty-state rounded-lg border border-dashed border-neutral-800 px-5 py-10 text-center" }, /* @__PURE__ */ React.createElement("p", { className: "text-sm text-neutral-300" }, "No rules for ", scopeLabel), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-neutral-600 mt-1" }, "Add a rule here to keep this sheet's formatting separate."), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add(), className: "mt-4" }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule")), scopedRules.map(({ rule: r, index: idx }, displayIdx) => {
     const typeDef = RULE_TYPES.find((t) => t.value === r.type);
     return /* @__PURE__ */ React.createElement(Card, { key: r.id, className: "p-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3 mb-4" }, /* @__PURE__ */ React.createElement(
       "input",
@@ -8574,8 +8701,17 @@ function FormattingRules({ rules, sheets, onChange }) {
     ))), typeDef?.desc && /* @__PURE__ */ React.createElement("p", { className: "text-[11px] text-neutral-500 mt-3" }, typeDef.desc));
   }), rules.length > 0 && /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", size: "md", onClick: () => add() }, /* @__PURE__ */ React.createElement(IconPlus, null), " Add rule"));
 }
+function IpMonitoringPreview({ sheet, year, month }) {
+  const sites = ipMonitoringSites(sheet);
+  const rowsPerDay = sites.reduce((sum, site) => sum + site.addresses.length + (site.addresses.length > 1 ? 1 : 0), 0);
+  const headerClass = "whitespace-nowrap border border-slate-700 bg-slate-900 px-2.5 py-2 text-white";
+  const cellClass = "whitespace-nowrap border border-slate-300 px-2.5 py-1.5";
+  const hourCells = () => HOURS_24.map((hour) => /* @__PURE__ */ React.createElement("td", { key: hour, className: `${cellClass} min-w-[48px]` }));
+  return /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto rounded-lg border border-neutral-800", role: "region", "aria-label": "IP Monitoring preview", tabIndex: 0 }, /* @__PURE__ */ React.createElement("table", { "data-plain-table": true, className: "w-full border-collapse bg-white text-[11px] text-slate-900" }, /* @__PURE__ */ React.createElement("caption", { className: "w-fit bg-[#d9ead3] px-2.5 py-1.5 text-left font-bold" }, "TOTAL CALLS"), /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, IP_MONITORING_HEADERS.map((label, index) => /* @__PURE__ */ React.createElement("th", { key: label, scope: "col", className: `${headerClass} ${index < 3 ? "text-left" : "text-center"}` }, label)))), [1, 2].map((day) => /* @__PURE__ */ React.createElement("tbody", { key: day }, day > 1 && /* @__PURE__ */ React.createElement("tr", { "aria-hidden": "true", className: "h-2 bg-slate-900" }, /* @__PURE__ */ React.createElement("td", { colSpan: IP_MONITORING_HEADERS.length })), sites.map((site, siteIndex) => /* @__PURE__ */ React.createElement(React.Fragment, { key: siteIndex }, site.addresses.map((address, index) => /* @__PURE__ */ React.createElement("tr", { key: index }, siteIndex === 0 && index === 0 && /* @__PURE__ */ React.createElement("th", { scope: "rowgroup", rowSpan: rowsPerDay, className: `${cellClass} text-left` }, previewDateFormat(new Date(year, month, day), IP_MONITORING_DATE_FORMAT)), index === 0 && /* @__PURE__ */ React.createElement("td", { rowSpan: site.addresses.length + (site.addresses.length > 1 ? 1 : 0), className: cellClass }, site.name), /* @__PURE__ */ React.createElement("th", { scope: "row", className: `${cellClass} text-left font-normal` }, address), hourCells())), site.addresses.length > 1 && /* @__PURE__ */ React.createElement("tr", { className: "bg-[#ffff00]" }, /* @__PURE__ */ React.createElement("th", { scope: "row", className: `${cellClass} text-left font-bold` }, "TOTAL"), hourCells())))))));
+}
 function Preview({ sheet, year, month }) {
   if (!sheet) return null;
+  if (sheet.layout === "ip_monitoring") return /* @__PURE__ */ React.createElement(IpMonitoringPreview, { sheet, year, month });
   if (sheet.layout === "hourly") {
     const hours = HOURS_24.slice(sheet.hourStart ?? 0, sheet.hourEnd ?? 24);
     const sample = Math.min(2, daysInMonth(year, month));

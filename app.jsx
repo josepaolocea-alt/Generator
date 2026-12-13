@@ -5,7 +5,22 @@
        ============================================================ */
     const HOURS_24 = ['12AM','1AM','2AM','3AM','4AM','5AM','6AM','7AM','8AM','9AM','10AM','11AM','12PM','1PM','2PM','3PM','4PM','5PM','6PM','7PM','8PM','9PM','10PM','11PM'];
     const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
-    const LAYOUT_LABELS = { hourly: 'Hourly Block', twohour: '2 Hour Report', flat: 'Flat Table', alarm: 'Alarm Log' };
+    const LAYOUT_LABELS = { hourly: 'Hourly Block', twohour: '2 Hour Report', flat: 'Flat Table', alarm: 'Alarm Log', ip_monitoring: 'IP Monitoring' };
+    const IP_MONITORING_SITES = [
+      { name: 'SORRENTO', addresses: ['120.28.180.165', '139.135.147.162'] },
+      { name: 'TECHGLOBAL (TG)', addresses: ['222.127.104.254'] },
+      { name: 'ROB EQUITABLE (RET)', addresses: ['180.232.79.114'] },
+    ];
+    const IP_MONITORING_HEADERS = ['DATE', 'SITE', 'IP ADDRESS', ...HOURS_24];
+    const IP_MONITORING_DATE_FORMAT = 'mmm d, yyyy';
+
+    function ipMonitoringSites(sheet) {
+      return IP_MONITORING_SITES.map((site, index) => ({
+        name: String(sheet.ipSites?.[index]?.name ?? site.name),
+        addresses: site.addresses.map((address, addressIndex) =>
+          String(sheet.ipSites?.[index]?.addresses?.[addressIndex] ?? address)),
+      }));
+    }
     const REPORT_INTERVAL_OPTIONS = [
       { minutes: 120, label: 'Every 2 hours', shortLabel: '2 hours' },
       { minutes: 60,  label: 'Hourly',       shortLabel: '1 hour' },
@@ -294,6 +309,19 @@
       return !(firstCell || metricCell);
     }
 
+    function readIpMonitoringSites(ws, headerRow) {
+      if (cellText(ws.getCell(headerRow, 1)).toUpperCase() !== 'DATE'
+        || !HOURS_24.every((hour, index) => parseReportTime(cellText(ws.getCell(headerRow, 4 + index))) === index * 60)
+        || cellText(ws.getCell(headerRow + 3, 3)).toUpperCase() !== 'TOTAL') return null;
+
+      const first = headerRow + 1;
+      const sites = [[first, first + 1], [first + 3], [first + 4]].map(rows => ({
+        name: cellText(ws.getCell(rows[0], 2)),
+        addresses: rows.map(row => cellText(ws.getCell(row, 3))),
+      }));
+      return sites.every(site => site.name && site.addresses.every(Boolean)) ? sites : null;
+    }
+
     async function parseXlsxToSheets(file) {
       const buf = await file.arrayBuffer();
       const wb = new ExcelJS.Workbook();
@@ -327,6 +355,11 @@
         if (!hdr) return;
 
         if (hdr.kind === 'hourly') {
+          const ipSites = readIpMonitoringSites(ws, hdr.row);
+          if (ipSites) {
+            sheets.push({ id: newId(), name: ws.name, layout: 'ip_monitoring', active: true, ipSites, note: '' });
+            return;
+          }
           const hourIndices = hdr.labels
             .filter(v => HOUR_LABEL_RE.test(v))
             .map(v => HOURS_24.indexOf(v.toUpperCase().replace(/\s+/g, '')))
@@ -1035,7 +1068,8 @@
         for (let rowNumber = 1; rowNumber <= (ws.rowCount || 0); rowNumber++) {
           const values = [];
           for (let colNumber = 1; colNumber <= (ws.columnCount || 0); colNumber++) {
-            values.push(googleSheetsCellValue(ws.getCell(rowNumber, colNumber)));
+            const cell = ws.getCell(rowNumber, colNumber);
+            values.push(cell.isMerged && cell.master !== cell ? null : googleSheetsCellValue(cell));
           }
           // The API does not need trailing cleared cells. They are already
           // removed by batchClear before these values are written.
@@ -1071,10 +1105,13 @@
         idx.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
         idx.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF111827' } };
         activeSheets.forEach(s => {
+          const items = s.layout === 'ip_monitoring'
+            ? ipMonitoringSites(s).flatMap(site => site.addresses).join(', ')
+            : visibleLabels((s.layout === 'hourly' || s.layout === 'twohour') ? s.metrics : s.columns).join(', ');
           idx.addRow({
             sheet: s.name,
             layout: LAYOUT_LABELS[s.layout],
-            items: visibleLabels((s.layout === 'hourly' || s.layout === 'twohour') ? s.metrics : s.columns).join(', '),
+            items,
           });
         });
         idx.addRow({});
@@ -1089,6 +1126,7 @@
         ws.properties.defaultRowHeight = 18;
         if (s.layout === 'hourly')       buildHourlySheet(ws, s, year, month, rules);
         else if (s.layout === 'twohour') buildTwoHourReportSheet(ws, s, year, month, rules);
+        else if (s.layout === 'ip_monitoring') buildIpMonitoringSheet(ws, s, year, month, rules);
         else if (s.layout === 'flat')    buildFlatSheet(ws, s, year, month, rules);
         else if (s.layout === 'alarm')   buildAlarmSheet(ws, s, rules);
       }
@@ -1128,6 +1166,7 @@
       { value: '__layout_hourly_no_separator__', label: 'Global rules for all Hourly Block with no row separator', layout: 'hourly', rowSeparator: false },
       { value: '__layout_twohour__', label: 'Global rules for all 2 Hour Report', layout: 'twohour' },
       { value: '__layout_flat__',   label: 'Global rules for all Flat Table',   layout: 'flat' },
+      { value: '__layout_ip_monitoring__', label: 'Global rules for all IP Monitoring', layout: 'ip_monitoring' },
     ];
 
     function sipLayoutScopeMatches(layoutScope, sheet) {
@@ -1163,12 +1202,12 @@
       };
     }
 
-    function applyTabularSheetRules(ws, sheet, allRules, dataStartRow, dataEndRow, totalCols) {
-      if (dataEndRow < dataStartRow || totalCols < 1) return;
+    function applyTabularSheetRules(ws, sheet, allRules, dataStartRow, dataEndRow, lastColumn, firstColumn = 1) {
+      if (dataEndRow < dataStartRow || lastColumn < firstColumn) return;
       const rules = rulesForSheet(allRules, sheet);
       if (!rules.length) return;
-      const firstCol = colLetter(1);
-      const lastCol = colLetter(totalCols);
+      const firstCol = colLetter(firstColumn);
+      const lastCol = colLetter(lastColumn);
       const dataRange = `${firstCol}${dataStartRow}:${lastCol}${dataEndRow}`;
       rules.forEach((r, idx) => {
         if (!r.enabled) return;
@@ -1194,7 +1233,9 @@
         } else if (r.type === 'zero') {
           ws.addConditionalFormatting({
             ref: dataRange,
-            rules: [{ type: 'expression', formulae: [`${firstCol}${dataStartRow}=0`], style, priority }],
+            rules: [{ type: 'expression', formulae: [firstColumn === 1
+              ? `${firstCol}${dataStartRow}=0`
+              : `AND(ISNUMBER(${firstCol}${dataStartRow}),${firstCol}${dataStartRow}=0)`], style, priority }],
           });
         }
       });
@@ -1504,6 +1545,92 @@
             rules: [{ type: 'expression', formulae: [`AND(${metricRow},${test})`], style, priority: 10 + index }],
           });
         });
+      }
+    }
+
+    function buildIpMonitoringSheet(ws, sheet, year, month, allRules) {
+      const sites = ipMonitoringSites(sheet);
+      const days = daysInMonth(year, month);
+      const totalCols = IP_MONITORING_HEADERS.length;
+      const firstHourCol = 4;
+      const hasNote = !!sheet.note?.trim();
+      const fill = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+      const gridLine = { style: 'thin', color: { argb: 'FFBFC7D0' } };
+      const headerFill = fill('FF111827');
+      const subtotalFill = fill('FFFFFF00');
+
+      if (hasNote) applyNoteStyle(ws, 1, totalCols, sheet);
+      const titleRow = hasNote ? 3 : 1;
+      const title = ws.getCell(titleRow, 1);
+      title.value = 'TOTAL CALLS';
+      title.font = { bold: true };
+      title.fill = fill('FFD9EAD3');
+
+      const header = ws.getRow(titleRow + 1);
+      header.values = IP_MONITORING_HEADERS;
+      header.height = 23;
+      header.eachCell(cell => {
+        cell.fill = headerFill;
+        cell.font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      });
+
+      ws.getColumn(1).width = 16;
+      ws.getColumn(2).width = Math.max(23, ...sites.map(site => site.name.length + 2));
+      ws.getColumn(3).width = 18;
+      for (let col = firstHourCol; col <= totalCols; col++) ws.getColumn(col).width = 7;
+      ws.views = [{ state: 'frozen', ySplit: header.number, ...(hasNote ? {} : { xSplit: 3 }), showGridLines: false }];
+
+      let row = header.number + 1;
+      for (let day = 1; day <= days; day++) {
+        const dateRow = row;
+        for (const site of sites) {
+          const firstSiteRow = row;
+          for (const address of site.addresses) {
+            ws.getCell(row, 3).value = address.trim();
+            row++;
+          }
+          const lastIpRow = row - 1;
+          applyTabularSheetRules(ws, sheet, allRules, firstSiteRow, lastIpRow, totalCols, firstHourCol);
+
+          if (site.addresses.length > 1) {
+            ws.mergeCells(firstSiteRow, 2, row, 2);
+            ws.getCell(row, 3).value = 'TOTAL';
+            for (let col = firstHourCol; col <= totalCols; col++) {
+              const letter = colLetter(col);
+              const readings = `${letter}${firstSiteRow}:${letter}${lastIpRow}`;
+              ws.getCell(row, col).value = {
+                formula: `IF(COUNT(${readings})=${site.addresses.length},SUM(${readings}),"")`,
+                result: '',
+              };
+            }
+            for (let col = 3; col <= totalCols; col++) {
+              const cell = ws.getCell(row, col);
+              cell.fill = subtotalFill;
+              cell.font = { bold: true, size: 10 };
+            }
+            row++;
+          }
+          ws.getCell(firstSiteRow, 2).value = site.name.trim();
+        }
+        ws.mergeCells(dateRow, 1, row - 1, 1);
+        const date = ws.getCell(dateRow, 1);
+        date.value = new Date(Date.UTC(year, month, day));
+        date.numFmt = IP_MONITORING_DATE_FORMAT;
+        date.font = { bold: true, size: 10 };
+        for (let r = dateRow; r < row; r++) {
+          for (let col = 1; col <= totalCols; col++) {
+            const cell = ws.getCell(r, col);
+            cell.border = { top: gridLine, bottom: gridLine, left: gridLine, right: gridLine };
+            cell.alignment = { horizontal: col < firstHourCol ? 'left' : 'right', vertical: 'middle' };
+            if (col >= firstHourCol) cell.numFmt = '#,##0';
+          }
+        }
+        if (day < days) {
+          ws.getRow(row).height = 9;
+          for (let col = 1; col <= totalCols; col++) ws.getCell(row, col).fill = headerFill;
+          row++;
+        }
       }
     }
 
@@ -6325,7 +6452,7 @@ https://bit.ly/4vrcu64`;
             ) : (
               <div className="space-y-1.5">
                 {imported.map((it) => {
-                  const count = (it.layout === 'hourly' || it.layout === 'twohour')
+                  const count = it.layout === 'ip_monitoring' ? '4 IPs' : (it.layout === 'hourly' || it.layout === 'twohour')
                     ? `${(it.metrics || []).length} metrics`
                     : `${(it.columns || []).length} cols`;
                   return (
@@ -6769,11 +6896,17 @@ https://bit.ly/4vrcu64`;
             next.dateFormat = sheet.dateFormat || 'd-mmm-yy';
             next.reportIntervalMinutes = reportIntervalMinutes(sheet);
           }
+        } else if (layout === 'ip_monitoring') {
+          if (sheet.name === 'New Sheet') next.name = LAYOUT_LABELS.ip_monitoring;
         } else {
           next.columns = sheet.columns?.length ? sheet.columns : (sheet.metrics?.length ? sheet.metrics : ['Column 1']);
         }
         onChange(next);
       };
+      const ipSites = sheet.layout === 'ip_monitoring' ? ipMonitoringSites(sheet) : null;
+      const updateIpSite = (index, patch) => update({
+        ipSites: ipSites.map((site, i) => i === index ? { ...site, ...patch } : site),
+      });
 
       return (
         <div className="space-y-10">
@@ -6790,15 +6923,13 @@ https://bit.ly/4vrcu64`;
                 {sheet.layout === 'hourly' && <Pill>{hourlyHasRowSeparator(sheet) ? 'With separator' : 'No separator'}</Pill>}
                 {sheet.layout === 'twohour' && <Pill>{reportTimeSlots(sheet).length} slots · {REPORT_INTERVAL_OPTIONS.find(option => option.minutes === reportIntervalMinutes(sheet))?.shortLabel}</Pill>}
                 {sheet.layout === 'twohour' && twoHourIncludesPrevMonthLastDay(sheet) && <Pill>+ prev month last day</Pill>}
-                {sheet.layout !== 'hourly' && sheet.layout !== 'twohour' && <Pill>{visibleItems(sheet.columns).length}/{(sheet.columns || []).length} columns</Pill>}
+                {ipSites && <Pill>4 IPs · 24 hours per day</Pill>}
+                {!ipSites && sheet.layout !== 'hourly' && sheet.layout !== 'twohour' && <Pill>{visibleItems(sheet.columns).length}/{(sheet.columns || []).length} columns</Pill>}
               </div>
             </div>
             <div className="flex flex-col gap-2 shrink-0 w-44">
-              <Select value={sheet.layout} onChange={e => setLayout(e.target.value)}>
-                <option value="hourly">Hourly Block</option>
-                <option value="twohour">2 Hour Report</option>
-                <option value="flat">Flat Table</option>
-                <option value="alarm">Alarm Log</option>
+              <Select aria-label="Sheet layout" value={sheet.layout} onChange={e => setLayout(e.target.value)}>
+                {Object.entries(LAYOUT_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
               </Select>
               <div className="flex gap-2">
                 <Btn variant="ghost" size="md" onClick={onDuplicate} className="flex-1">Duplicate</Btn>
@@ -7061,6 +7192,30 @@ https://bit.ly/4vrcu64`;
                 <ListEditor items={sheet.metrics || []} onChange={(v) => update({ metrics: v })} placeholder="e.g. PLDT SIP" label="metric" withColor />
               </CollapsibleSection>
             </>
+          ) : ipSites ? (
+            <section className="space-y-3">
+              <SectionLabel hint={`${MONTHS[month]} ${year} · 12AM to 11PM each day`}>Monitored sites</SectionLabel>
+              <p className="text-xs text-neutral-400">Enter hourly call counts in the generated workbook. The two IPs at the first site have a subtotal that appears once both readings for an hour are entered. Enter 0 for an observed zero.</p>
+              {ipSites.map((site, siteIndex) => (
+                <Card key={siteIndex} className="p-4">
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <label className="block text-xs text-neutral-400">
+                      Site {siteIndex + 1}
+                      <Input className="mt-1.5" value={site.name} onChange={e => updateIpSite(siteIndex, { name: e.target.value })} />
+                    </label>
+                    {site.addresses.map((address, addressIndex) => (
+                      <label key={addressIndex} className="block text-xs text-neutral-400">
+                        IP address{site.addresses.length > 1 ? ` ${addressIndex + 1}` : ''}
+                        <Input className="mt-1.5 font-mono" spellCheck={false} value={address}
+                          onChange={e => updateIpSite(siteIndex, {
+                            addresses: site.addresses.map((value, i) => i === addressIndex ? e.target.value : value),
+                          })} />
+                      </label>
+                    ))}
+                  </div>
+                </Card>
+              ))}
+            </section>
           ) : (
             <div>
               <SectionLabel hint={sheet.layout === 'alarm' ? 'Click the List badge to add per-column dropdown options' : null}>Columns</SectionLabel>
@@ -7140,7 +7295,7 @@ https://bit.ly/4vrcu64`;
               <Btn variant="ghost" size="md" onClick={() => add()}><IconPlus /> Add rule</Btn>
             </div>
             <p className="w-full text-[11px] text-neutral-500">
-              Rules can be global, layout-wide, row-separator-specific, or assigned to one sheet. Unchecked rules are disabled and will not be applied during generation. Max-in-row, max-in-column, weekend, separator, and metric-name rules are hourly-only; threshold, blank, and zero rules also work on flat/alarm sheets.
+              Rules can be global, layout-wide, row-separator-specific, or assigned to one sheet. Unchecked rules are disabled and will not be applied during generation. Max-in-row, max-in-column, weekend, separator, and metric-name rules are hourly-only. Threshold, blank, and zero rules also work on Flat Table, Alarm Log, and IP Monitoring input cells.
             </p>
           </div>
           {rules.length === 0 && (
@@ -7227,8 +7382,58 @@ https://bit.ly/4vrcu64`;
     /* ============================================================
        Preview
        ============================================================ */
+    function IpMonitoringPreview({ sheet, year, month }) {
+      const sites = ipMonitoringSites(sheet);
+      const rowsPerDay = sites.reduce((sum, site) => sum + site.addresses.length + (site.addresses.length > 1 ? 1 : 0), 0);
+      const headerClass = 'whitespace-nowrap border border-slate-700 bg-slate-900 px-2.5 py-2 text-white';
+      const cellClass = 'whitespace-nowrap border border-slate-300 px-2.5 py-1.5';
+      const hourCells = () => HOURS_24.map(hour => <td key={hour} className={`${cellClass} min-w-[48px]`}></td>);
+      return (
+        <div className="overflow-x-auto rounded-lg border border-neutral-800" role="region" aria-label="IP Monitoring preview" tabIndex={0}>
+          <table data-plain-table className="w-full border-collapse bg-white text-[11px] text-slate-900">
+            <caption className="w-fit bg-[#d9ead3] px-2.5 py-1.5 text-left font-bold">TOTAL CALLS</caption>
+            <thead>
+              <tr>
+                {IP_MONITORING_HEADERS.map((label, index) => <th key={label} scope="col" className={`${headerClass} ${index < 3 ? 'text-left' : 'text-center'}`}>{label}</th>)}
+              </tr>
+            </thead>
+            {[1, 2].map(day => (
+              <tbody key={day}>
+                {day > 1 && <tr aria-hidden="true" className="h-2 bg-slate-900"><td colSpan={IP_MONITORING_HEADERS.length} /></tr>}
+                {sites.map((site, siteIndex) => (
+                  <React.Fragment key={siteIndex}>
+                    {site.addresses.map((address, index) => (
+                      <tr key={index}>
+                        {siteIndex === 0 && index === 0 && (
+                          <th scope="rowgroup" rowSpan={rowsPerDay} className={`${cellClass} text-left`}>
+                            {previewDateFormat(new Date(year, month, day), IP_MONITORING_DATE_FORMAT)}
+                          </th>
+                        )}
+                        {index === 0 && (
+                          <td rowSpan={site.addresses.length + (site.addresses.length > 1 ? 1 : 0)} className={cellClass}>{site.name}</td>
+                        )}
+                        <th scope="row" className={`${cellClass} text-left font-normal`}>{address}</th>
+                        {hourCells()}
+                      </tr>
+                    ))}
+                    {site.addresses.length > 1 && (
+                      <tr className="bg-[#ffff00]">
+                        <th scope="row" className={`${cellClass} text-left font-bold`}>TOTAL</th>
+                        {hourCells()}
+                      </tr>
+                    )}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            ))}
+          </table>
+        </div>
+      );
+    }
+
     function Preview({ sheet, year, month }) {
       if (!sheet) return null;
+      if (sheet.layout === 'ip_monitoring') return <IpMonitoringPreview sheet={sheet} year={year} month={month} />;
       if (sheet.layout === 'hourly') {
         const hours = HOURS_24.slice(sheet.hourStart ?? 0, sheet.hourEnd ?? 24);
         const sample = Math.min(2, daysInMonth(year, month));
