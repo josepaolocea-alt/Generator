@@ -1159,13 +1159,64 @@
       return filename;
     }
 
-    async function buildBlankSipFcsReport(year, month) {
+    const SIP_FCS_TEMPLATE_VERSION = 1;
+
+    function sipFcsTemplateFields(source, fields) {
+      return Object.fromEntries(fields.flatMap(key => {
+        const value = source?.[key];
+        return typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value) ? [[key, value]] : [];
+      }));
+    }
+
+    function sipFcsTemplateItems(items) {
+      return (Array.isArray(items) ? items : []).map(item => {
+        if (typeof item === 'string') return item;
+        const fields = sipFcsTemplateFields(item, ['label', 'hidden', 'color', 'colorExtend']);
+        if (Array.isArray(item?.dropdown)) {
+          fields.dropdown = item.dropdown.map(option => typeof option === 'string'
+            ? option : sipFcsTemplateFields(option, ['label', 'color']));
+        }
+        return fields;
+      });
+    }
+
+    function makeSipFcsReportTemplate({ sheets, rules, includeIndex }) {
+      const active = (Array.isArray(sheets) ? sheets : []).filter(sheet =>
+        sheet?.active && typeof sheet.name === 'string' && Object.hasOwn(LAYOUT_LABELS, sheet.layout));
+      if (!active.length) throw new Error('Activate at least one SIP / FCS tab before publishing.');
+      return {
+        version: SIP_FCS_TEMPLATE_VERSION,
+        includeIndex: !!includeIndex,
+        sheets: active.map(sheet => {
+          const layout = sipFcsTemplateFields(sheet, [
+            'id', 'name', 'layout', 'note', 'noteFontFamily', 'noteFontSize', 'noteFontColor',
+            'noteBold', 'noteItalic', 'noteUnderline', 'noteAlign', 'dateFormat', 'dateHeader', 'metricHeader',
+            'hourStart', 'hourEnd', 'rowSeparator', 'bordersOnData', 'borderStyle', 'borderColor',
+            'reportIntervalMinutes', 'includePrevMonthLastDay',
+          ]);
+          layout.active = true;
+          if (sheet.layout === 'ip_monitoring') layout.ipSites = ipMonitoringSites(sheet);
+          else if (sheet.layout === 'hourly' || sheet.layout === 'twohour') layout.metrics = sipFcsTemplateItems(sheet.metrics);
+          else layout.columns = sipFcsTemplateItems(sheet.columns);
+          return layout;
+        }),
+        // Keep disabled rules too: a disabled IP Monitoring max rule is an explicit opt-out.
+        rules: (Array.isArray(rules) ? rules : []).map(rule => sipFcsTemplateFields(rule, [
+          'type', 'targetSheet', 'enabled', 'threshold', 'metricMatch', 'color', 'fontColor', 'bold',
+        ])),
+      };
+    }
+
+    async function buildBlankSipFcsReport(year, month, template) {
       if (!Number.isInteger(year) || year < 1900 || year > 9999
         || !Number.isInteger(month) || month < 0 || month >= MONTHS.length) {
         throw new Error('Choose a valid month and enter a four-digit year.');
       }
-      const sheets = [...DEFAULT_SHEETS, { id: 's_ip_monitoring', name: 'IP Monitoring', layout: 'ip_monitoring', active: true }];
-      const { blob } = await buildSipFcsBlob({ year, month, sheets, rules: [], includeIndex: true, changelog: '' });
+      if (template?.version !== SIP_FCS_TEMPLATE_VERSION) {
+        throw new Error('Ask an Admin to publish the SIP / FCS report template before generating.');
+      }
+      const { sheets, rules, includeIndex } = makeSipFcsReportTemplate(template);
+      const { blob } = await buildSipFcsBlob({ year, month, sheets, rules, includeIndex, changelog: '' });
       return { title: `${MONTHS[month]} ${year} SIP FCS Hourly Record`, blob };
     }
 
@@ -3989,10 +4040,13 @@
         });
       }
 
-      async function createBlankSipFcsSheet(year, month, oauthClientId, stillSignedIn) {
+      async function createBlankSipFcsSheet(year, month, oauthClientId, loadTemplate, stillSignedIn) {
+        // Open Google's popup from the click, then fetch the current template before creating a file.
         const token = await authorizeNewSheet(oauthClientId);
         if (!stillSignedIn()) return null;
-        const { title, blob } = await buildBlankSipFcsReport(year, month);
+        const template = await loadTemplate();
+        if (!stillSignedIn()) return null;
+        const { title, blob } = await buildBlankSipFcsReport(year, month, template);
         if (!stillSignedIn()) return null;
         const fileId = await uploadNewSheet(title, blob, token);
         return stillSignedIn() ? { title, url: sheetUrl(fileId) } : null;
@@ -6739,7 +6793,7 @@ https://bit.ly/4vrcu64`;
               <Card className="max-w-xl p-5 sm:p-6">
                 <h3 className="text-lg font-semibold">Create a blank monthly report</h3>
                 <p className="mt-2 text-sm text-neutral-400">
-                  Create a new spreadsheet in the Google Drive account you choose. The standard SIP / FCS tabs, including IP Monitoring, come with dates and formulas ready for entry.
+                  Create a new spreadsheet in the Google Drive account you choose. The Admin’s published SIP / FCS template supplies the tabs, formatting, and formulas. Reading cells are blank.
                 </p>
                 <form className="mt-5 space-y-4" aria-busy={creation.busy}
                   onSubmit={e => { e.preventDefault(); if (validYear && googleConfigured) onCreate(Number(year), month); }}>
@@ -6759,6 +6813,9 @@ https://bit.ly/4vrcu64`;
                   {googleLoading && <p role="status" className="text-sm text-neutral-400">Checking Google Sheets setup…</p>}
                   {!googleConfigured && !googleLoading && (
                     <p className="text-sm text-amber-300">Ask your app administrator to configure Google Sheets for this app.</p>
+                  )}
+                  {googleConfigured && (
+                    <p className="text-xs text-neutral-400">The app checks for the latest published template when you create the report.</p>
                   )}
                   <Btn type="submit" disabled={creation.busy || !validYear || !googleConfigured}>
                     {creation.busy ? <><span className="loader" /> Creating…</> : 'Create blank Google Sheet'}
@@ -14113,6 +14170,7 @@ https://bit.ly/4vrcu64`;
     };
     const ROLE_LABELS = { admin: 'Admin', semi_admin: 'Semi-admin' };
     const SIP_FCS_GOOGLE_SETTINGS = ['settings', 'sipFcsGoogle'];
+    const SIP_FCS_REPORT_TEMPLATE = ['settings', 'sipFcsReportTemplate'];
     function isSuperAdminEmail(email) {
       return !!email && SUPER_ADMINS.includes(email.trim().toLowerCase());
     }
@@ -14231,7 +14289,45 @@ https://bit.ly/4vrcu64`;
       );
     }
 
-    function UsersAdminPanel({ sync, sipFcsGoogle, savedGoogleClientId, onSipFcsGoogleSaved }) {
+    function SipFcsTemplateSettings({ source }) {
+      const [publishing, setPublishing] = useState(false);
+      const [message, setMessage] = useState(null);
+      const sheetCount = (source?.sheets || []).filter(s => s.active).length;
+
+      const publish = async () => {
+        if (!source || publishing || !window.__fb || !window.__fbm) return;
+        setPublishing(true);
+        setMessage(null);
+        try {
+          const template = makeSipFcsReportTemplate(source);
+          const { doc, setDoc } = window.__fbm;
+          await setDoc(doc(window.__fb.db, ...SIP_FCS_REPORT_TEMPLATE), template);
+          setMessage({ text: `Published ${template.sheets.length} tabs for new Semi-admin reports.` });
+        } catch (error) {
+          setMessage({ error: true, text: isFirestorePermissionDenied(error)
+            ? 'Firestore denied the publish. Publish the latest firestore.rules and check your Admin access.'
+            : syncErrorMessage(error, 'Could not publish the report template') });
+        } finally {
+          setPublishing(false);
+        }
+      };
+
+      return (
+        <Card className="p-4 space-y-3">
+          <SectionLabel>Shared SIP / FCS report template</SectionLabel>
+          <p className="text-xs text-neutral-400">
+            Publish your active SIP / FCS tabs, header notes, and formatting rules for signed-in users to generate blank reports. Publish again after you change the setup.
+          </p>
+          {!source && <p className="text-xs text-amber-300">Load your saved SIP / FCS configuration before publishing.</p>}
+          <Btn size="sm" disabled={publishing || !sheetCount} onClick={publish}>
+            {publishing ? 'Publishing…' : 'Publish current SIP / FCS template'}
+          </Btn>
+          {message && <p role={message.error ? 'alert' : 'status'} className={`text-xs ${message.error ? 'text-red-300' : 'text-emerald-300'}`}>{message.text}</p>}
+        </Card>
+      );
+    }
+
+    function UsersAdminPanel({ sync, sipFcsGoogle, savedGoogleClientId, onSipFcsGoogleSaved, sipFcsTemplateSource }) {
       const [rows, setRows] = useState([]);
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState(null);
@@ -14377,6 +14473,7 @@ https://bit.ly/4vrcu64`;
 
           <SipFcsGoogleSettings key={sync.uid} clientId={sipFcsGoogle.clientId}
             suggestedClientId={savedGoogleClientId} loading={sipFcsGoogle.loading} onSaved={onSipFcsGoogleSaved} />
+          <SipFcsTemplateSettings key={`template-${sync.uid}`} source={sipFcsTemplateSource} />
           <div className="rounded-lg border border-neutral-800 bg-neutral-950/40 p-4 text-[12px] text-neutral-400 leading-relaxed">
             <div className="text-[10px] uppercase tracking-[0.2em] text-neutral-500 mb-2">How roles work</div>
             <ul className="space-y-1.5 list-disc pl-5">
@@ -15266,9 +15363,21 @@ https://bit.ly/4vrcu64`;
         const request = { uid };
         blankSipRequestRef.current = request;
         const stillSignedIn = () => auth.currentUser?.uid === uid && blankSipRequestRef.current === request;
+        const loadTemplate = async () => {
+          const { doc, getDocFromServer } = window.__fbm;
+          try {
+            const snapshot = await getDocFromServer(doc(window.__fb.db, ...SIP_FCS_REPORT_TEMPLATE));
+            return snapshot.data();
+          } catch (error) {
+            if (isFirestorePermissionDenied(error)) {
+              throw new Error('The shared report template is unavailable. Ask an Admin to publish the latest Firestore rules.');
+            }
+            throw error;
+          }
+        };
         setBlankSipCreation({ uid, busy: true });
         try {
-          const result = await googleSheetsSync.createBlankSipFcsSheet(year, month, blankSipOAuthClientId, stillSignedIn);
+          const result = await googleSheetsSync.createBlankSipFcsSheet(year, month, blankSipOAuthClientId, loadTemplate, stillSignedIn);
           if (result && stillSignedIn()) setBlankSipCreation({ uid, busy: false, result });
         } catch (error) {
           if (stillSignedIn()) {
@@ -15981,7 +16090,7 @@ ${tabLine}
       const isWlSms = state.module === 'whitelist_sms';
       const isRca = state.module === 'rca';
       const isProcedure = state.module === 'procedure';
-      const isUsers = state.module === 'users';
+      const isUsers = state.module === 'users' && roleEnforced && isAdmin;
       const whitelistSms = wlSmsNormalizeState(state.whitelistSms);
       const setWhitelistSms = useCallback((next) => setState(s => {
         const prev = wlSmsNormalizeState(s.whitelistSms);
@@ -16106,6 +16215,7 @@ ${tabLine}
               <div className="p-8 max-w-5xl w-full">
                 <div className="anim-fade-in">
                   <UsersAdminPanel sync={sync} sipFcsGoogle={sharedSipFcsGoogle} savedGoogleClientId={googleClientId || GOOGLE_OAUTH_CLIENT_ID}
+                    sipFcsTemplateSource={canEditSipFcs && sync.status !== 'loading' && stateOwnerUid(state) === sync.uid ? state : null}
                     onSipFcsGoogleSaved={clientId => setSipFcsGoogle({ uid: sync.uid, loading: false, clientId })} />
                 </div>
               </div>
